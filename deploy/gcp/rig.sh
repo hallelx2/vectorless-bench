@@ -209,7 +209,15 @@ EOS
       g compute instances add-metadata "$vm" --zone="$ZONE" \
         --metadata="engine-ref=$ENGINE_REF,bench-ref=$BENCH_REF,model=$MODEL,thinking-budget=$THINKING_BUDGET" \
         --metadata-from-file=startup-script="$HERE/rig-startup.sh" >/dev/null
-      g compute instances start "$vm" --zone="$ZONE" >/dev/null && echo "started $vm"
+      if [ "$(g compute instances describe "$vm" --zone="$ZONE" --format='value(status)')" = RUNNING ]; then
+        # A running VM does not boot, so its startup script would not re-run
+        # and the old ready marker would pass wait_ready at once while the old
+        # build kept serving. Clear the marker and run the script now.
+        on "$vm" "sudo rm -f /var/run/vlb-ready && sudo nohup google_metadata_script_runner startup >/dev/null 2>&1 &" >/dev/null
+        echo "re-running startup on $vm"
+      else
+        g compute instances start "$vm" --zone="$ZONE" >/dev/null && echo "started $vm"
+      fi
     done
     for vm in "$@"; do wait_ready "$vm"; done
     ;;
