@@ -184,7 +184,13 @@ class VectorlessRetriever:
                 body, name, ctype = d.content.encode("utf-8"), f"{d.doc_id}.md", d.content_type
             key = None
             if self.reuse_documents:
-                key = "vlbench-" + hashlib.sha256(name.encode() + b"\0" + body).hexdigest()[:40]
+                # The model is part of the key: a document indexed on another
+                # model has another tree, so a run must not reuse it (the
+                # engine's database outlives a change of model; 2026-12-20,
+                # Gemini to Claude). The rig gives the engine and the bench
+                # the same model.
+                model = (getattr(self, "model", None) or "").encode()
+                key = "vlbench-" + hashlib.sha256(name.encode() + b"\0" + body + b"\0" + model).hexdigest()[:40]
             resp = self._client.ingest_document(source=body, filename=name, content_type=ctype,
                                                 idempotency_key=key)
             doc_id = resp.document_id

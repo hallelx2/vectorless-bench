@@ -227,3 +227,12 @@ def test_setup_ingests_concurrently_and_counts_reused_documents():
     assert len(r._doc_ids) == 8 and r._doc_ids["d3"] == "srv_d3.md"
     assert all(k and k.startswith("vlbench-") for k in state["keys"]) and len(set(state["keys"])) == 8
     assert r.setup_meta["reused_documents"] == 1 and r.setup_meta["ingest_concurrency"] == 4
+
+    # Another model, same documents: every key changes, so nothing indexed
+    # on the first model is reused.
+    first = list(state["keys"])
+    state["keys"].clear()
+    r.model = "claude-haiku-5-5"
+    r._doc_ids = {}
+    r.setup([Doc(doc_id=f"d{i}", title="t", content=f"body {i}") for i in range(8)])
+    assert not set(first) & set(state["keys"])
