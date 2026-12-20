@@ -168,6 +168,10 @@ def run(cfg: RunConfig, progress: bool = True) -> Path:
             }
             if getattr(retriever, "engine_version", None):
                 engine_versions[system] = retriever.engine_version
+            # On disk as soon as each system has built its index: a run
+            # stopped partway keeps the index costs of what it finished.
+            (out_dir / "setup.json").write_text(json.dumps(setup_info, indent=2, default=str),
+                                                encoding="utf-8")
             try:
                 spend.add(getattr(su, "cost_usd", 0.0) if su else 0.0)
                 if cfg.phase == "throughput":
