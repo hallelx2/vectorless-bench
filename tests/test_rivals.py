@@ -685,3 +685,48 @@ def test_pageindex_summary_concurrency_comes_from_the_environment(monkeypatch):
     assert pi.PageIndexRetriever(model="claude-haiku-5-5").summary_concurrency == 8
     monkeypatch.delenv("VLBENCH_PAGEINDEX_SUMMARY_CONCURRENCY")
     assert pi.PageIndexRetriever(model="claude-haiku-5-5").summary_concurrency == 2
+
+
+def test_pageindex_answer_starts_after_the_last_tool_call():
+    """Claude narrates before a tool call; that text is not the answer."""
+    import time as _t
+    from vectorless_bench.retrievers import pageindex as pi
+
+    events = [
+        {"type": "answer", "delta": "Let me look at the structure."},
+        {"type": "tool_call", "call_id": "1", "name": "get_page_content", "arguments": {"pages": "3"}},
+        {"type": "tool_result", "call_id": "1", "name": "get_page_content", "output": "revenue 10"},
+        {"type": "answer", "delta": "Revenue was 10."},
+    ]
+
+    class _Stream:
+        @property
+        def events(self):
+            t_first = None
+            for e in events:
+                if e["type"] == "tool_call":
+                    t_first = _t.time()
+                    _t.sleep(0.01)
+                yield e
+            _t.sleep(0.01)
+            pi._SINK.add("anthropic/claude-haiku-5-5", 1000, 50, 0, 0.1, ended=t_first)
+            pi._SINK.add("anthropic/claude-haiku-5-5", 2000, 80, 0, 0.1, ended=_t.time())
+
+    class _Client:
+        def chat(self, q, doc_id, stream, **kw):
+            return _Stream()
+
+    r = pi.PageIndexRetriever.__new__(pi.PageIndexRetriever)
+    r._client, r._doc_ids, r.model = _Client(), {"d": "pi-1"}, "claude-haiku-5-5"
+    res = r.retrieve(Question(qid="q", doc_id="d", question="revenue?"), k=5)
+    assert res.trace["retrieval_llm_calls"] == 1 and res.usage.input_tokens == 1000
+    assert res.trace["answer_chars"] == len("Revenue was 10.")
+
+
+def test_pageindex_text_documents_are_not_applicable():
+    from vectorless_bench.retrievers import pageindex as pi
+
+    r = pi.PageIndexRetriever.__new__(pi.PageIndexRetriever)
+    r._doc_ids, r._not_pdf = {}, {"manual"}
+    res = r.retrieve(Question(qid="q", doc_id="manual", question="?"), k=5)
+    assert res.error.startswith("n/a:")

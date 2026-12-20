@@ -329,12 +329,19 @@ class PageIndexRetriever:
             # The indexing lane passes backend keys to litellm.completion verbatim.
             index["backend"] = self._thinking_fields()
         self._client = PageIndexClient(index=index, chat={"model": self._route(self.retrieve_model)})
+        self._not_pdf: set = set()
         self.setup_meta = {"pageindex_version": md.version("pageindex"), "failed": [],
                            "summary_concurrency": self.summary_concurrency}
         t0 = time.perf_counter()
         token = _SINK.enter(self.setup_usage)
         try:
             for d in corpus:
+                if not (d.path and d.path.lower().endswith(".pdf")):
+                    # PageIndex 0.4's local mode reads PDFs only ("only PDF
+                    # files are supported in local mode"): a text document is
+                    # a question it cannot be asked, not a failure.
+                    self._not_pdf.add(d.doc_id)
+                    continue
                 path = self._source_path(d)
                 # Vertex shared capacity refuses bursts (429); a document is
                 # retried after a pause until patience_seconds() runs out,
@@ -362,6 +369,7 @@ class PageIndexRetriever:
             _SINK.ended_before(self.setup_usage, 0.0)  # close the ledger
         self.setup_seconds = time.perf_counter() - t0
         self.setup_meta["usage_complete"] = drained
+        self.setup_meta["not_pdf"] = sorted(self._not_pdf)
         # Indexing is serial per document, so the model-call seconds are the
         # LLM phase and the rest is PageIndex's local parse and bookkeeping
         # (summary calls overlap at summary_concurrency, so the LLM figure is
@@ -371,8 +379,9 @@ class PageIndexRetriever:
         self.setup_meta["local_seconds"] = round(max(0.0, self.setup_seconds - llm_seconds), 3)
 
     def _source_path(self, d: Doc) -> str:
-        """PageIndex's own parser reads the original: a PDF as is, anything
-        else as Markdown (its other supported input)."""
+        """The file PageIndex's parser reads: a PDF as is. (Its local mode
+        refuses anything else, so setup only sends PDFs; the Markdown
+        branch serves the cloud mode.)"""
         if d.path and d.path.lower().endswith((".pdf", ".md")):
             return d.path
         p = Path(self.storage) / "src" / f"{re.sub(r'[^A-Za-z0-9_.-]+', '_', d.doc_id)[:150]}.md"
@@ -414,6 +423,9 @@ class PageIndexRetriever:
             return RetrievalResult(qid=question.qid, system=self.name, query=question.question, cold=cold,
                                    error="n/a: PageIndex's agent reads one indexed document; this question spans the corpus"), None
         pid = self._doc_ids.get(question.doc_id)
+        if pid is None and question.doc_id in getattr(self, "_not_pdf", ()):
+            return RetrievalResult(qid=question.qid, system=self.name, query=question.question, cold=cold,
+                                   error="n/a: PageIndex's local mode reads PDFs only; this document is text"), None
         if pid is None:
             return RetrievalResult(qid=question.qid, system=self.name, query=question.question, cold=cold,
                                    error=f"document {question.doc_id!r} was not indexed by PageIndex"), None
@@ -435,6 +447,10 @@ class PageIndexRetriever:
             for ev in stream.events:
                 kind = ev.get("type")
                 if kind == "tool_call":
+                    # Text the model wrote before this call (Claude narrates
+                    # a step before taking it) was not the answer: the
+                    # answer is what follows the last tool call.
+                    retrieval_ms, answer_at, answer_chars = None, None, 0
                     name = str(ev.get("name"))
                     tools.append(name)
                     args[str(ev.get("call_id") or len(tools))] = ev.get("arguments")

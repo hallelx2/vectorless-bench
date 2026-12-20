@@ -56,11 +56,16 @@ class VectorRagRetriever:
         self._chunks: List[Chunk] = []
         self._vectors: List[List[float]] = []  # memory backend
         self._conn = None
-        # one table per embedding model, so two vector systems in one run
+        # one table per embedding model AND per process: two vector systems
+        # in one run, or two runs sharing a Postgres (parallel datasets on
+        # one worker, 2026-12-20: MultiHop-RAG's BGE run read LegalBench's
+        # rows after the other run dropped and refilled the shared table),
         # never read each other's rows
+        import os as _os
         import re as _re
 
-        self._table = "vlbench_chunks_" + _re.sub(r"[^a-z0-9]+", "_", self.embedding_model.lower()).strip("_")[:40]
+        self._table = ("vlbench_chunks_" + _re.sub(r"[^a-z0-9]+", "_", self.embedding_model.lower()).strip("_")[:40]
+                       + f"_p{_os.getpid()}")
         self._matrix = None  # memory backend: normalised numpy matrix
 
     # -- embeddings --------------------------------------------------------
