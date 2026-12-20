@@ -376,6 +376,11 @@ class VectorlessRetriever:
             )
 
         usage = self._usage_from(resp)
+        fallback = _served_by_fallback(getattr(resp, "timing", None))
+        if fallback:
+            return RetrievalResult(qid=question.qid, system=self.name, query=question.question,
+                                   error=fallback, usage=usage, cold=cold,
+                                   trace={"timing": _dump(getattr(resp, "timing", None))})
         return RetrievalResult(
             qid=question.qid,
             system=self.name,
@@ -417,6 +422,11 @@ class VectorlessRetriever:
         except Exception as e:  # pragma: no cover - network
             return RetrievalResult(qid=question.qid, system=self.name, query=question.question,
                                    error=str(e), cold=cold)
+        fallback = _served_by_fallback(getattr(resp, "timing", None))
+        if fallback:
+            return RetrievalResult(qid=question.qid, system=self.name, query=question.question,
+                                   error=fallback, usage=self._usage_from(resp), cold=cold,
+                                   trace={"mode": "corpus", "timing": _dump(getattr(resp, "timing", None))})
         sections: List[RetrievedSection] = []
         for ev in resp.evidence or []:
             doc = logical.get(ev.document_id, ev.document_id)
@@ -479,6 +489,24 @@ def _parse_time(s: str):
         return datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def _served_by_fallback(timing: object) -> Optional[str]:
+    """Why a response is not Vectorless's own, or None.
+
+    When the Judge provider refuses outright (no credit, a revoked key, an
+    outage) the engine serves the query from its fallback strategy, which
+    navigates with the answer model, and the response still names the
+    strategy "navigate" (pkg/retrieval/fallback.go). Its timing shows it: Judge
+    calls that failed and answer-model calls the Judge strategy never makes.
+    Scoring that as Vectorless would score another system, as the 2026-12-20
+    dev run did for 37 LegalBench-RAG questions."""
+    t = _dump(timing) or {}
+    judge, answer = t.get("judge") or {}, t.get("answer_model") or {}
+    if (judge.get("failed") or 0) > 0 and (answer.get("calls") or 0) > 0:
+        return ("served by the engine's fallback strategy: the Judge provider refused "
+                f"{judge.get('failed')} call(s); not a Vectorless result")
+    return None
 
 
 def _dump(obj: object):

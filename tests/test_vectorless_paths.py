@@ -264,3 +264,39 @@ def test_a_document_the_engine_refuses_is_recorded_not_fatal():
     assert [f["doc"] for f in r.setup_meta["failed"]] == ["scan"]
     res = r.retrieve(Question(qid="q", doc_id="scan", question="?"), k=5)
     assert res.error and "not ingested" in res.error
+
+
+def test_an_answer_served_by_the_engines_fallback_is_an_error_not_a_vectorless_result():
+    """When the Judge provider refuses (no credit, 2026-12-20), the engine
+    serves the query from its fallback strategy and still names it
+    "navigate". That is another system: the question must fail loudly, not
+    be scored as Vectorless."""
+    from types import SimpleNamespace as NS
+
+    from vectorless_bench.retrievers.vectorless import VectorlessRetriever, _PathIndex
+    from vectorless_bench.schema import Question
+
+    def timing(judge_failed, answer_calls):
+        return NS(model_dump=lambda: {"judge": {"calls": 2, "failed": judge_failed},
+                                      "answer_model": {"calls": answer_calls, "failed": 0}})
+
+    class _Client:
+        def __init__(self, t):
+            self.t = t
+
+        def query(self, doc, question, **kw):
+            return NS(sections=[NS(id="s1", title="Item 7", content="revenue 10", page=None, confidence=None)],
+                      strategy="navigate", model="", abstained=False, elapsed_ms=900, timing=self.t,
+                      usage=NS(input_tokens=10, output_tokens=5, total_tokens=15, cost_usd=0.0001, llm_calls=3))
+
+    def run(t):
+        r = VectorlessRetriever.__new__(VectorlessRetriever)
+        r.name, r._client, r.server_cache_disabled = "vectorless", _Client(t), True
+        r.model = r.max_tokens = r.max_parallel_calls = None
+        r._doc_ids, r._paths = {"d": "srv_d"}, {"d": _PathIndex()}
+        return r.retrieve(Question(qid="q", doc_id="d", question="revenue?"), k=5)
+
+    served = run(timing(judge_failed=2, answer_calls=3))
+    assert served.error and "fallback" in served.error
+    ok = run(timing(judge_failed=0, answer_calls=0))
+    assert ok.error is None and ok.sections
