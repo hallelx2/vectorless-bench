@@ -71,6 +71,9 @@ def _load_dataset(cfg: RunConfig):
         questions = ds.questions_for_available_corpus()  # skip missing docs
     else:
         questions = ds.questions()
+    if cfg.holdout_seeds:
+        held = {q.qid for s in cfg.holdout_seeds for q in ds.subset(list(questions), cfg.limit, s)}
+        questions = [q for q in questions if q.qid not in held]
     questions = ds.subset(questions, cfg.limit, cfg.sample_seed)
     # Keep only docs the selected questions are asked over. A per-document
     # question is asked over its own document. A corpus-level question

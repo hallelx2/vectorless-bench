@@ -54,3 +54,15 @@ def test_thinking_budget_env(monkeypatch):
     assert _llm.thinking_budget() is None
     monkeypatch.setenv("VLBENCH_THINKING_BUDGET", "512")
     assert _llm.thinking_budget() == 512
+
+
+def test_a_dev_split_never_shares_a_question_with_the_held_out_one():
+    from vectorless_bench.config import RunConfig
+    from vectorless_bench.runner import _load_dataset
+
+    test = RunConfig(dataset="fixtures", limit=3, sample_seed=0)
+    dev = RunConfig(dataset="fixtures", limit=3, sample_seed=1, holdout_seeds=[0])
+    _, _, tq = _load_dataset(test)
+    _, _, dq = _load_dataset(dev)
+    assert tq and dq
+    assert not {q.qid for q in tq} & {q.qid for q in dq}

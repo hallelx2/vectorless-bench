@@ -22,6 +22,7 @@
 # Knobs (env): PROJECT ZONE MACHINE ENGINE_REF BENCH_REF BUCKET MODEL THINKING_BUDGET
 #   ANSWER_MODEL (worker-run: the shared model every system and the answer step use)
 #   WORKER_SYSTEMS (worker-run: a comma list, to split one dataset's systems across workers)
+#   WORKER_ARGS (worker-run: extra vlbench run flags, e.g. "--sample-seed 1 --holdout-seed 0" for the dev split)
 #   ENGINE_ZONE (the engine VM's zone when workers sit in another one; the VPC is global)
 # Prereqs: gcloud logged in; the vlbench-runner service account (Vertex user,
 # bucket writer, secret accessor); secrets vlbench-typesafe-api-key (the Jev
@@ -186,8 +187,8 @@ for d in $DATASETS; do
   echo "=== \$(date -u +%FT%TZ) \$d"
   mkdir -p data/\$d
   gcloud storage rsync -r --quiet $BUCKET/data/\$d data/\$d
-  out=/results/acc-\$d${ANSWER_MODEL:+-$ANSWER_MODEL}-$NAME-$STAMP
-  HOME=/root /usr/local/bin/uv run --no-sync vlbench run --config configs/pilot/\$d.yaml --phase accuracy --out \$out ${ANSWER_MODEL:+--answer-model $ANSWER_MODEL} ${WORKER_SYSTEMS:+--systems $WORKER_SYSTEMS} || failed="\$failed \$d"
+  out=/results/acc-\$d${ANSWER_MODEL:+-$ANSWER_MODEL}${RUN_TAG:+-$RUN_TAG}-$NAME-$STAMP
+  HOME=/root /usr/local/bin/uv run --no-sync vlbench run --config configs/pilot/\$d.yaml --phase accuracy --out \$out ${ANSWER_MODEL:+--answer-model $ANSWER_MODEL} ${WORKER_SYSTEMS:+--systems $WORKER_SYSTEMS} ${WORKER_ARGS:-} || failed="\$failed \$d"
   gcloud storage cp -r \$out $BUCKET/runs/
   gcloud storage cp /root/$JOB.log $BUCKET/runs/$JOB.log
 done

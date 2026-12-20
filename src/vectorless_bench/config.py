@@ -22,6 +22,10 @@ class RunConfig:
     cold: bool = True  # intent to bypass caches (see retriever notes)
     limit: Optional[int] = None  # sample this many questions (stratified)
     sample_seed: int = 0
+    # Questions another seed's sample would pick are removed before this
+    # run samples, so a dev split never shares a question with the test
+    # split (seed 0 is the pilot): tune on one, report on the other.
+    holdout_seeds: List[int] = field(default_factory=list)
     out_dir: str = "runs"
 
     # models
