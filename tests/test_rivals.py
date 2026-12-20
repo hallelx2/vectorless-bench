@@ -662,6 +662,10 @@ def test_raptor_builds_documents_concurrently_and_charges_every_one(monkeypatch)
     fake = types.ModuleType("raptor")
     fake.RetrievalAugmentation, fake.RetrievalAugmentationConfig = _RA, lambda **kw: kw
     monkeypatch.setitem(sys.modules, "raptor", fake)
+    cu = types.ModuleType("raptor.cluster_utils")
+    cu.perform_clustering = lambda *a, **k: "clustered"
+    fake.cluster_utils = cu
+    monkeypatch.setitem(sys.modules, "raptor.cluster_utils", cu)
     monkeypatch.setenv("VLBENCH_RAPTOR_BUILD_CONCURRENCY", "4")
     r = rp.RaptorRetriever(model="claude-haiku-5-5")
     monkeypatch.setattr(r, "_models", lambda: (None, None, None))
@@ -670,6 +674,8 @@ def test_raptor_builds_documents_concurrently_and_charges_every_one(monkeypatch)
     assert state["peak"] > 1 and r.setup_meta["build_concurrency"] == 4
     assert len(r._ras) == 7 and [f["doc"] for f in r.setup_meta["failed"]] == ["d3"]
     assert abs(r.setup_usage.cost_usd - 0.008) < 1e-9
+    assert getattr(cu.perform_clustering, "_vlbench_serialized", False), "clustering takes turns"
+    assert cu.perform_clustering() == "clustered"
 
 
 def test_pageindex_summary_concurrency_comes_from_the_environment(monkeypatch):

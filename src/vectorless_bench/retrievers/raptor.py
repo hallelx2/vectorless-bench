@@ -56,6 +56,29 @@ def _embed_patient(call, attempts: int = 8):
     raise RuntimeError("unreachable")
 
 
+_CLUSTER_LOCK = threading.RLock()
+
+
+def _serialize_clustering() -> None:
+    """RAPTOR clusters with UMAP, whose numba kernels abort the process when
+    two threads enter them at once ("Numba workqueue threading layer is
+    terminating", 2026-12-20). Trees built in parallel take turns at the
+    clustering step; their summary calls, where the time goes, stay
+    parallel. Idempotent."""
+    from raptor import cluster_utils  # type: ignore
+
+    inner = cluster_utils.perform_clustering
+    if getattr(inner, "_vlbench_serialized", False):
+        return
+
+    def perform_clustering(*args, **kwargs):
+        with _CLUSTER_LOCK:
+            return inner(*args, **kwargs)
+
+    perform_clustering._vlbench_serialized = True  # type: ignore[attr-defined]
+    cluster_utils.perform_clustering = perform_clustering
+
+
 class RaptorRetriever:
     name = "raptor"
 
@@ -134,6 +157,8 @@ class RaptorRetriever:
                 with self._lock:
                     failed.append({"doc": d.doc_id, "error": str(e)[:300]})
 
+        if self.build_concurrency > 1:
+            _serialize_clustering()
         if self.build_concurrency == 1:
             for d in corpus:
                 build(d)
