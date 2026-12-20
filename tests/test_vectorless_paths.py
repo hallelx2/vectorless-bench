@@ -236,3 +236,31 @@ def test_setup_ingests_concurrently_and_counts_reused_documents():
     r._doc_ids = {}
     r.setup([Doc(doc_id=f"d{i}", title="t", content=f"body {i}") for i in range(8)])
     assert not set(first) & set(state["keys"])
+
+
+def test_a_document_the_engine_refuses_is_recorded_not_fatal():
+    from types import SimpleNamespace as NS
+
+    from vectorless_bench.retrievers.vectorless import VectorlessRetriever
+    from vectorless_bench.schema import Doc, Question
+
+    class _Client:
+        def ingest_document(self, source, filename, content_type, idempotency_key=None):
+            if filename.startswith("scan"):
+                raise RuntimeError("parse: pdf: parsed but no extractable text")
+            return NS(document_id="srv_" + filename)
+
+        def wait_for_ready(self, doc_id, timeout):
+            return NS(created_at="2999-01-01T00:00:00Z")
+
+        def get_document_tree(self, doc_id):
+            return NS(sections=[])
+
+    r = VectorlessRetriever.__new__(VectorlessRetriever)
+    r._client, r.ingest_concurrency, r.reuse_documents, r.ingest_timeout = _Client(), 2, False, 5
+    r._doc_ids, r._paths, r.setup_usage = {}, {}, None
+    r.setup([Doc(doc_id="scan", title="t", content="x"), Doc(doc_id="ok", title="t", content="y")])
+    assert list(r._doc_ids) == ["ok"]
+    assert [f["doc"] for f in r.setup_meta["failed"]] == ["scan"]
+    res = r.retrieve(Question(qid="q", doc_id="scan", question="?"), k=5)
+    assert res.error and "not ingested" in res.error

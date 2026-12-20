@@ -208,14 +208,29 @@ class VectorlessRetriever:
         started_at = datetime.now(timezone.utc)
         t0 = time.perf_counter()
         reused = 0
+        failed: List[Dict[str, str]] = []
+
+        def ingest_or_record(d: Doc):
+            # One document the engine cannot take (a scanned PDF, with no
+            # OCR yet) must not void the run, as for every rival: it is
+            # recorded, and its questions fail as "not ingested".
+            try:
+                return ingest(d)
+            except Exception as e:  # pragma: no cover - network
+                failed.append({"doc": d.doc_id, "error": str(e)[:300]})
+                return d.doc_id, None, False
+
         with ThreadPoolExecutor(max_workers=self.ingest_concurrency) as pool:
-            for logical, doc_id, was_reused in pool.map(ingest, corpus):
-                self._doc_ids[logical] = doc_id
+            for logical, doc_id, was_reused in pool.map(ingest_or_record, corpus):
+                if doc_id is not None:
+                    self._doc_ids[logical] = doc_id
                 reused += int(was_reused)
+        if corpus and not self._doc_ids:
+            raise RuntimeError(f"no document was ingested: {failed[0]['error'] if failed else '?'}")
         for logical, doc_id in self._doc_ids.items():
             self._paths[logical] = self._build_path_index(doc_id)
         self.setup_meta = {"documents": len(corpus), "ingest_concurrency": self.ingest_concurrency,
-                           "reused_documents": reused}
+                           "reused_documents": reused, "failed": failed}
         self.setup_seconds = time.perf_counter() - t0
 
     def teardown(self) -> None:  # pragma: no cover - network
