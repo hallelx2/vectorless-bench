@@ -34,7 +34,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .._llm import DEFAULT_MODEL, patience_seconds, project, require_vertex_model
+from .._claude import is_claude, thinking_param
+from .._llm import DEFAULT_MODEL, patience_seconds, project, require_model
 from ..datasets.base import CORPUS
 from ..pricing import compute
 from ..schema import Doc, Question, RetrievalResult, RetrievedSection, Usage
@@ -260,10 +261,10 @@ class PageIndexRetriever:
     def __init__(self, model: str = DEFAULT_MODEL, retrieve_model: Optional[str] = None,
                  storage_path: Optional[str] = None, summary_concurrency: int = 2,
                  **_: object) -> None:
-        require_vertex_model(model)
+        require_model(model)
         self.model = model
         self.retrieve_model = retrieve_model or model
-        require_vertex_model(self.retrieve_model)
+        require_model(self.retrieve_model)
         self.storage = storage_path or tempfile.mkdtemp(prefix="vlbench-pageindex-")
         self.summary_concurrency = summary_concurrency
         self.setup_seconds = 0.0
@@ -273,20 +274,31 @@ class PageIndexRetriever:
         self.setup_meta: Dict[str, Any] = {}
 
     def _route(self, m: str) -> str:
-        return f"vertex_ai/{m}"
+        return f"anthropic/{m}" if is_claude(m) else f"vertex_ai/{m}"
+
+    def _thinking_fields(self) -> Dict[str, Any]:
+        """The run's thinking setting in the wire's own vocabulary, so
+        PageIndex thinks exactly as much as every other system. Claude only:
+        on Vertex the thinking budget reaches LiteLLM another way."""
+        if not is_claude(getattr(self, "model", "") or ""):
+            return {}
+        th = thinking_param()
+        return {"thinking": th} if th else {}
 
     def setup(self, corpus: List[Doc]) -> None:
-        os.environ.setdefault("VERTEXAI_PROJECT", project())
-        os.environ.setdefault("VERTEXAI_LOCATION", os.environ.get("GOOGLE_CLOUD_LOCATION", "global"))
+        if not is_claude(self.model):
+            os.environ.setdefault("VERTEXAI_PROJECT", project())
+            os.environ.setdefault("VERTEXAI_LOCATION", os.environ.get("GOOGLE_CLOUD_LOCATION", "global"))
         _install_callback()
         from pageindex import PageIndexClient  # type: ignore
         import importlib.metadata as md
 
-        self._client = PageIndexClient(
-            index={"model": self._route(self.model), "storage_path": self.storage,
-                   "summary_concurrency": self.summary_concurrency},
-            chat={"model": self._route(self.retrieve_model)},
-        )
+        index: Dict[str, Any] = {"model": self._route(self.model), "storage_path": self.storage,
+                                 "summary_concurrency": self.summary_concurrency}
+        if self._thinking_fields():
+            # The indexing lane passes backend keys to litellm.completion verbatim.
+            index["backend"] = self._thinking_fields()
+        self._client = PageIndexClient(index=index, chat={"model": self._route(self.retrieve_model)})
         self.setup_meta = {"pageindex_version": md.version("pageindex"), "failed": []}
         t0 = time.perf_counter()
         token = _SINK.enter(self.setup_usage)
@@ -384,7 +396,9 @@ class PageIndexRetriever:
         t0 = time.perf_counter()
         token = _SINK.enter(usage)
         try:
-            stream = self._client.chat(question.question, doc_id=pid, stream=True)
+            extra = self._thinking_fields()
+            stream = self._client.chat(question.question, doc_id=pid, stream=True,
+                                       **({"extra_body": extra} if extra else {}))
             for ev in stream.events:
                 kind = ev.get("type")
                 if kind == "tool_call":

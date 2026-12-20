@@ -23,7 +23,12 @@
 #   ANSWER_MODEL (worker-run: the shared model every system and the answer step use)
 # Prereqs: gcloud logged in; the vlbench-runner service account (Vertex user,
 # bucket writer, secret accessor); secrets vlbench-typesafe-api-key (the Jev
-# key) and vlbench-engine-api-key (created by `up` if missing).
+# key) and vlbench-engine-api-key (created by `up` if missing); for a claude-*
+# MODEL, vlbench-anthropic-api-key (the Claude key every system and the
+# engine use). Embeddings stay on Vertex whatever the MODEL.
+#
+# Restart stopped VMs on new refs or a new model, keeping their disks:
+#   MODEL=claude-haiku-5-5 ENGINE_REF=... BENCH_REF=... deploy/gcp/rig.sh restart VM [VM ...]
 set -euo pipefail
 
 PROJECT=${PROJECT:-vectorless-prod}
@@ -65,7 +70,16 @@ ensure_secrets() {
     echo "  printf %s \"\$TYPESAFE_API_KEY\" | gcloud secrets create vlbench-typesafe-api-key --project $PROJECT --data-file=-" >&2
     exit 1
   fi
-  for s in vlbench-engine-api-key vlbench-typesafe-api-key; do
+  local secrets="vlbench-engine-api-key vlbench-typesafe-api-key"
+  case "$MODEL" in claude-*)
+    if ! g secrets describe vlbench-anthropic-api-key >/dev/null 2>&1; then
+      echo "missing secret vlbench-anthropic-api-key (MODEL=$MODEL runs on Anthropic): create it" >&2
+      echo "from a file holding the key, with gcloud secrets create ... --data-file=FILE" >&2
+      exit 1
+    fi
+    secrets="$secrets vlbench-anthropic-api-key" ;;
+  esac
+  for s in $secrets; do
     g secrets add-iam-policy-binding "$s" --member="serviceAccount:$SA" --role=roles/secretmanager.secretAccessor >/dev/null
   done
 }
@@ -159,7 +173,7 @@ case $cmd in
 set -uo pipefail
 set -a; . /etc/vlbench.env; set +a
 cd /opt/vectorless-bench
-git fetch -q origin && git checkout -q $BENCH_REF && git pull -q --ff-only || true
+git fetch -q origin && { git checkout -q --detach origin/$BENCH_REF 2>/dev/null || git checkout -q --detach $BENCH_REF; } || true
 HOME=/root /usr/local/bin/uv sync -q --extra all
 mkdir -p data/cache
 gcloud storage rsync -r --quiet $BUCKET/data/cache data/cache
@@ -178,6 +192,21 @@ gcloud storage cp /root/$JOB.log $BUCKET/runs/$JOB.log
 EOS
     on "$NAME" "sudo bash -c 'setsid nohup bash /root/$JOB.sh > /root/$JOB.log 2>&1 < /dev/null &'; echo started"
     echo "started $JOB on $NAME ($DATASETS); results -> $BUCKET/runs/acc-<dataset>-$STAMP/"
+    ;;
+  restart)
+    # A stopped VM keeps its disk (datasets, environment, indexes): give it
+    # the current startup script and refs, start it, wait until ready. The
+    # startup script re-runs on every boot and re-reads this metadata.
+    shift
+    [ $# -gt 0 ] || { echo "usage: rig.sh restart VM [VM ...]" >&2; exit 2; }
+    ensure_secrets
+    for vm in "$@"; do
+      g compute instances add-metadata "$vm" --zone="$ZONE" \
+        --metadata="engine-ref=$ENGINE_REF,bench-ref=$BENCH_REF,model=$MODEL,thinking-budget=$THINKING_BUDGET" \
+        --metadata-from-file=startup-script="$HERE/rig-startup.sh" >/dev/null
+      g compute instances start "$vm" --zone="$ZONE" >/dev/null && echo "started $vm"
+    done
+    for vm in "$@"; do wait_ready "$vm"; done
     ;;
   worker-down)
     NAME=${2:?usage: rig.sh worker-down NAME}

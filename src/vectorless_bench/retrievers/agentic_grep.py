@@ -24,7 +24,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from .._llm import DEFAULT_MODEL, generate_patient, require_vertex_model
+from .._llm import DEFAULT_MODEL, generate_patient, require_model
 from ..datasets.base import CORPUS
 from ..schema import Doc, Question, RetrievalResult, RetrievedSection, Usage
 
@@ -117,7 +117,7 @@ class AgenticGrepRetriever:
     name = "agentic_grep"
 
     def __init__(self, model: str = DEFAULT_MODEL, max_turns: int = 12, context: str = "read", **_: object) -> None:
-        require_vertex_model(model)
+        require_model(model)
         if context not in ("read", "cited"):
             raise ValueError(f"context must be 'read' or 'cited', not {context!r}")
         self.model = model

@@ -1,12 +1,22 @@
 """Model calls for the baselines that use a generative model (full-context,
-PageIndex, the agentic rivals, the answer step) — all of them on Gemini through
-Google Cloud Vertex AI.
+PageIndex, the agentic rivals, the answer step): Gemini through Google Cloud
+Vertex AI, or Claude through Anthropic's Messages API (see _claude.py).
+
+2026-12-20: the benchmark's generative calls move to Claude Haiku 5.5. Vertex's
+shared Gemini quota refused about nine calls in ten at benchmark pace and
+voided every PageIndex question on 2026-10-17. A `claude-*` model name routes a
+call to _claude; the interface, the concurrency gate and the patience loop are
+the same for both. Embeddings stay on Vertex. The rule that keeps the
+comparison fair is unchanged: every system answers with the SAME model and the
+SAME thinking setting, which config.validate enforces.
+
+What follows describes the Vertex path.
 
 Why Vertex only: the benchmark's model spend is paid by Google Cloud credits,
 which cover Gemini on Vertex and nothing else, and the comparison is only fair
 if every system answers with the SAME model and the SAME thinking cap
 (owner decision, 2026-10-16: "everything vertex ai gemini models or bge
-models"). `require_vertex_model` enforces it; a config naming anything else
+models"). `require_model` enforces it; a config naming anything else
 fails before a run starts rather than half-way through.
 
 It mirrors what llmgate's provider/vertex does for the engine — real token
@@ -27,6 +37,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from . import _claude
 from .pricing import compute
 from .schema import Usage
 
@@ -82,7 +93,7 @@ def _busy(e: Exception) -> bool:
     if code is None:
         code = getattr(e, "status_code", None)
     if isinstance(code, int):
-        return code in (429, 503)
+        return code in (429, 503, 529)  # 529: Anthropic overloaded
     msg = str(e)
     return "RESOURCE_EXHAUSTED" in msg or "UNAVAILABLE" in msg
 
@@ -119,12 +130,12 @@ def genai_client():
         return _client
 
 
-def require_vertex_model(model: str) -> None:
-    """Refuse anything that is not a Gemini model served by Vertex."""
-    if not model or not model.startswith("gemini"):
+def require_model(model: str) -> None:
+    """Refuse anything that is not Gemini on Vertex or Claude on Anthropic."""
+    if not model or not (model.startswith("gemini") or model.startswith("claude")):
         raise ValueError(
-            f"model {model!r} is not a Gemini model on Vertex; this benchmark runs every "
-            "generative call on Vertex Gemini (see _llm.py)"
+            f"model {model!r} is neither a Gemini model on Vertex nor a Claude model; this "
+            "benchmark runs every generative call on one of the two (see _llm.py)"
         )
 
 
@@ -171,7 +182,7 @@ def complete(
     json_mode: bool = False,
     cached_content: Optional[str] = None,
 ) -> Completion:
-    """One generateContent call on Vertex."""
+    """One call with a single user turn."""
     return generate(
         model,
         system=system,
@@ -193,10 +204,17 @@ def generate(
     json_mode: bool = False,
     tools: Optional[List[Any]] = None,
     cached_content: Optional[str] = None,
+    cache_first_part: bool = False,
 ) -> Completion:
-    """generateContent with full control: multi-turn contents, function tools
-    and a context cache. Used directly by the agentic rivals."""
-    require_vertex_model(model)
+    """One call with full control: multi-turn contents, function tools and a
+    cache (a Vertex context cache by name, or on Claude a breakpoint after the
+    first user part). Used directly by the agentic rivals. Temperature is not
+    sent to Claude, which rejects sampling parameters."""
+    require_model(model)
+    if _claude.is_claude(model):
+        return _with_retries(lambda: _claude.generate(
+            model, system=system, contents=contents, max_tokens=max_tokens,
+            json_mode=json_mode, tools=tools, cache_first_part=cache_first_part))
     from google.genai import types  # type: ignore
 
     cfg: Dict[str, Any] = {"max_output_tokens": max_tokens, "temperature": temperature}
@@ -259,10 +277,47 @@ def generate(
 
 
 def count_tokens(model: str, text: str) -> int:
-    """The model's own token count, from Vertex's countTokens."""
-    require_vertex_model(model)
+    """The model's own token count: Vertex's countTokens, or Anthropic's."""
+    require_model(model)
+    if _claude.is_claude(model):
+        return _claude.count_tokens(model, [{"role": "user", "parts": [{"text": text}]}])
     r = genai_client().models.count_tokens(model=model, contents=text)
     return int(r.total_tokens or 0)
+
+
+def count_content_tokens(model: str, contents: List[Any]) -> int:
+    """The model's own token count for genai-shaped contents (PDF parts
+    included)."""
+    require_model(model)
+    if _claude.is_claude(model):
+        return _claude.count_tokens(model, contents)
+    r = genai_client().models.count_tokens(model=model, contents=contents)
+    return int(r.total_tokens or 0)
+
+
+def _with_retries(call: Any) -> Completion:
+    """Run one model call under the shared gate, retrying a refusal for
+    load with the same jittered backoff the Vertex path uses."""
+    import random
+    import time as _time
+
+    retries = 0
+    delay = 1.0
+    while True:
+        try:
+            _wait_cooldown()
+            with _GATE:
+                out = call()
+            out.retries = retries
+            return out
+        except Exception as e:
+            if not _busy(e) or retries >= _MAX_RETRIES:
+                raise
+            retries += 1
+            wait = delay * (0.5 + random.random())
+            _cooldown(wait * 0.5)
+            _time.sleep(wait)
+            delay = min(delay * 2, _MAX_DELAY)
 
 
 def patience_seconds() -> float:

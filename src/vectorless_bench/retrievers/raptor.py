@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .._llm import DEFAULT_MODEL, _busy, complete_patient, genai_client, require_vertex_model
+from .._llm import DEFAULT_MODEL, _busy, complete_patient, genai_client, require_model
 from ..datasets.base import CORPUS
 from ..pricing import compute_embedding, count_tokens
 from ..schema import Doc, Question, RetrievalResult, RetrievedSection, Usage
@@ -61,7 +61,7 @@ class RaptorRetriever:
 
     def __init__(self, model: str = DEFAULT_MODEL, embedding_model: str = "gemini-embedding-2",
                  tb_max_tokens: int = 100, **_: object) -> None:
-        require_vertex_model(model)
+        require_model(model)
         self.model, self.embedding_model, self.tb_max_tokens = model, embedding_model, tb_max_tokens
         self.setup_seconds = 0.0
         self.setup_usage = Usage()

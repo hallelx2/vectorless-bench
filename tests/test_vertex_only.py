@@ -23,10 +23,11 @@ def test_local_bge_and_jev_are_allowed():
     validate(RunConfig(embedding_model="BAAI/bge-m3", judge=True, judge_model="jev-latest"))
 
 
-def test_require_vertex_model():
-    _llm.require_vertex_model("gemini-2.5-flash-lite")
+def test_require_model():
+    _llm.require_model("gemini-2.5-flash-lite")
+    _llm.require_model("claude-haiku-5-5")
     with pytest.raises(ValueError):
-        _llm.require_vertex_model("gpt-4o-mini")
+        _llm.require_model("gpt-4o-mini")
 
 
 class _UM:

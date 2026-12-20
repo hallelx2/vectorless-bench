@@ -29,7 +29,8 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .._llm import DEFAULT_MODEL, count_tokens, genai_client, generate, require_vertex_model
+from .._llm import DEFAULT_MODEL, count_content_tokens, genai_client, generate, require_model
+from .._claude import is_claude
 from ..datasets.base import CORPUS
 from ..schema import Doc, Question, RetrievalResult, RetrievedSection, Usage
 
@@ -61,7 +62,7 @@ class FullContextRetriever:
         pdf_input: bool = False,
         **_: object,
     ) -> None:
-        require_vertex_model(model)
+        require_model(model)
         self.model = model
         self.max_context_tokens = max_context_tokens
         self.max_output_tokens = max_output_tokens
@@ -95,14 +96,17 @@ class FullContextRetriever:
         if doc.doc_id not in self._tokens:
             from google.genai import types  # type: ignore
 
-            r = genai_client().models.count_tokens(
-                model=self.model, contents=[types.Content(role="user", parts=[self._doc_part(doc)])])
-            self._tokens[doc.doc_id] = int(r.total_tokens or 0)
+            self._tokens[doc.doc_id] = count_content_tokens(
+                self.model, [types.Content(role="user", parts=[self._doc_part(doc)])])
         return self._tokens[doc.doc_id]
 
     def _cache_for(self, doc: Doc) -> Optional[str]:
-        """A live cache for the document, held for the caller: release it
-        with _release once the request that uses it is done."""
+        """A live Vertex cache for the document, held for the caller: release
+        it with _release once the request that uses it is done. Claude has
+        no cache object: the document goes in every request with a cache
+        breakpoint after it (see retrieve), so this returns None there."""
+        if is_claude(self.model):
+            return None
         if not self.cache or self._doc_tokens(doc) < _MIN_CACHE_TOKENS:
             return None
         with self._cache_lock:
@@ -191,8 +195,11 @@ class FullContextRetriever:
             q = types.Part(text=f"QUESTION:\n{question.question}")
             contents = [types.Content(role="user", parts=[q] if cache else [self._doc_part(doc), q])]
             try:
+                # On Claude, the breakpoint after the document makes every
+                # later question on it a cache read (a tenth of the input rate).
                 out = generate(self.model, system=_SYSTEM, contents=contents, max_tokens=self.max_output_tokens,
-                               json_mode=True, cached_content=cache)
+                               json_mode=True, cached_content=cache,
+                               cache_first_part=self.cache and is_claude(self.model))
             finally:
                 self._release(cache)
         except Exception as e:  # pragma: no cover - network
@@ -202,7 +209,8 @@ class FullContextRetriever:
             qid=question.qid, system=self.name, query=question.question,
             sections=sections, usage=out.usage, latency_ms=(time.perf_counter() - t0) * 1000.0,
             strategy="full-context" + ("-pdf" if self.pdf_input else ""), cold=cold,
-            trace={"model": self.model, "doc_tokens": ntok, "cached": bool(cache)},
+            trace={"model": self.model, "doc_tokens": ntok,
+                   "cached": bool(cache) or (self.cache and is_claude(self.model))},
             # The ceiling answers from everything it read, not from its quotes.
             answer_parts=[self._doc_part(doc)],
         )

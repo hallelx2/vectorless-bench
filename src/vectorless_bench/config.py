@@ -25,8 +25,9 @@ class RunConfig:
     out_dir: str = "runs"
 
     # models
-    # Every generative call is Gemini on Vertex; every embedding is Gemini on
-    # Vertex or a local BGE model (see _llm.py). validate() enforces it.
+    # Every generative call is Gemini on Vertex or Claude on Anthropic, one
+    # family per run; every embedding is Gemini on Vertex or a local BGE model
+    # (see _llm.py). validate() enforces it.
     model: str = "gemini-3.5-flash-lite"  # the answer model, shared by every system (HAL-3048)
     embedding_model: str = "gemini-embedding-2"
     judge: bool = False
@@ -67,7 +68,12 @@ class RunConfig:
 
 
 def _is_vertex_or_local(model: str) -> bool:
-    return model.startswith("gemini") or model.startswith("jev") or "/" in model
+    return (model.startswith("gemini") or model.startswith("claude") or model.startswith("jev")
+            or "/" in model)
+
+
+def _family(model: str) -> str:
+    return "claude" if model.startswith("claude") else "gemini" if model.startswith("gemini") else ""
 
 
 def validate(cfg: "RunConfig") -> None:
@@ -88,8 +94,18 @@ def validate(cfg: "RunConfig") -> None:
     bad = {k: v for k, v in named.items() if not _is_vertex_or_local(v)}
     if bad:
         raise ValueError(
-            "models outside Vertex Gemini / local BGE / Jev: "
+            "models outside Vertex Gemini / Claude / local BGE / Jev: "
             + ", ".join(f"{k}={v!r}" for k, v in sorted(bad.items()))
+        )
+    # Fairness: every generative call in a run comes from one family, so no
+    # system answers with a different provider's model than another.
+    generative = {k: v for k, v in named.items()
+                  if k != "embedding_model" and not k.endswith("embedding_model") and _family(v)}
+    families = {_family(v) for v in generative.values()}
+    if len(families) > 1:
+        raise ValueError(
+            "a run mixes generative model families: "
+            + ", ".join(f"{k}={v!r}" for k, v in sorted(generative.items()))
         )
 
 

@@ -29,7 +29,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
-from .._llm import DEFAULT_MODEL, _patiently, complete, complete_patient, require_vertex_model
+from .._llm import DEFAULT_MODEL, _patiently, complete, complete_patient, require_model
 from ..datasets.base import CORPUS
 from ..schema import Doc, Question, RetrievalResult, RetrievedSection, Usage
 from ._chunk import chunk_doc
@@ -66,7 +66,7 @@ class MemWalkerRetriever:
 
     def __init__(self, model: str = DEFAULT_MODEL, segment_tokens: int = 1000, fanout: int = 8,
                  max_steps: int = 20, build_concurrency: int = 8, **_: object) -> None:
-        require_vertex_model(model)
+        require_model(model)
         self.model, self.segment_tokens, self.fanout = model, segment_tokens, fanout
         self.max_steps, self.build_concurrency = max_steps, build_concurrency
         self.setup_seconds = 0.0

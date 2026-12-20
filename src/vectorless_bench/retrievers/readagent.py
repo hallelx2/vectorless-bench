@@ -26,7 +26,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List
 
-from .._llm import DEFAULT_MODEL, _patiently, complete, complete_patient, require_vertex_model
+from .._llm import DEFAULT_MODEL, _patiently, complete, complete_patient, require_model
 from ..datasets.base import CORPUS
 from ..schema import Doc, Question, RetrievalResult, RetrievedSection, Usage
 
@@ -59,7 +59,7 @@ class ReadAgentRetriever:
 
     def __init__(self, model: str = DEFAULT_MODEL, min_words: int = 280, max_words: int = 600,
                  max_lookups: int = 5, build_concurrency: int = 8, **_: object) -> None:
-        require_vertex_model(model)
+        require_model(model)
         self.model, self.min_words, self.max_words = model, min_words, max_words
         self.max_lookups, self.build_concurrency = max_lookups, build_concurrency
         self.setup_seconds = 0.0
