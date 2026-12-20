@@ -53,6 +53,10 @@ if [ "$ROLE" = engine ]; then
   # Request bodies up to 100 MiB (the default is 32): MMLongBench holds a
   # 45.7 MB PDF, and a refused upload leaves Vectorless with no document.
   printf '\ngovernance:\n  max_body_size_bytes: 104857600\n' >> /etc/vectorless-engine.yaml
+  # A benchmark measures cold retrieval: the engine's result cache would
+  # answer a repeated (document, question) from memory with no cost and no
+  # confidences (retrievers/vectorless.py, note 2).
+  sed -i 's|^  retrieval:$|  retrieval:\n    cache:\n      enabled: false|' /etc/vectorless-engine.yaml
   umask 077
   cat > /etc/vectorless-engine.env <<EOF
 VLS_DATABASE_URL=postgres://vectorless:vectorless@127.0.0.1:5432/engine?sslmode=disable
