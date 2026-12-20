@@ -173,7 +173,8 @@ case $cmd in
 set -uo pipefail
 set -a; . /etc/vlbench.env; set +a
 cd /opt/vectorless-bench
-git fetch -q origin && { git checkout -q --detach origin/$BENCH_REF 2>/dev/null || git checkout -q --detach $BENCH_REF; } || true
+git fetch -q origin && { git checkout -q --detach origin/$BENCH_REF 2>/dev/null || git checkout -q --detach $BENCH_REF; } \
+  || { echo "=== cannot check out $BENCH_REF: refusing to run stale code"; gcloud storage cp /root/$JOB.log $BUCKET/runs/$JOB.log; exit 1; }
 HOME=/root /usr/local/bin/uv sync -q --extra all
 mkdir -p data/cache
 gcloud storage rsync -r --quiet $BUCKET/data/cache data/cache
