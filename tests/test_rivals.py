@@ -219,6 +219,51 @@ def test_pageindex_times_retrieval_to_the_first_answer_token(monkeypatch):
     assert res.trace["answer_cost_usd"] > 0
 
 
+def test_pageindex_splits_cost_by_when_calls_ended_not_when_they_reported():
+    """On the Anthropic route LiteLLM reports a streamed call only after the
+    whole stream closes: every report lands after the first answer token.
+    Calls that ENDED before it are still retrieval."""
+    import time as _t
+    from vectorless_bench.retrievers import pageindex as pi
+
+    events = [
+        {"type": "tool_call", "call_id": "1", "name": "get_document_structure", "arguments": {}},
+        {"type": "tool_result", "call_id": "1", "name": "get_document_structure", "output": "tree"},
+        {"type": "tool_call", "call_id": "2", "name": "get_page_content", "arguments": {"pages": "85"}},
+        {"type": "tool_result", "call_id": "2", "name": "get_page_content", "output": "VaR was $47 million"},
+        {"type": "answer", "delta": "VaR fell."},
+    ]
+
+    class _Stream:
+        @property
+        def events(self):
+            ended = []
+            for e in events:
+                if e["type"] == "tool_call":
+                    ended.append(_t.time())  # the turn that asked for this tool is over
+                    _t.sleep(0.01)
+                yield e
+            _t.sleep(0.01)
+            answer_ended = _t.time()
+            # every report arrives now, after the answer
+            for t in ended:
+                pi._SINK.add("anthropic/claude-haiku-5-5", 1000, 50, 0, 0.1, ended=t)
+            pi._SINK.add("anthropic/claude-haiku-5-5", 2000, 80, 0, 0.1, ended=answer_ended)
+
+    class _Client:
+        def chat(self, q, doc_id, stream, **kw):
+            return _Stream()
+
+    r = pi.PageIndexRetriever.__new__(pi.PageIndexRetriever)
+    r._client, r._doc_ids, r.model = _Client(), {"d": "pi-1"}, "claude-haiku-5-5"
+    res = r.retrieve(Question(qid="q", doc_id="d", question="VaR?"), k=5)
+    assert res.error is None
+    assert res.usage.llm_calls == 2 and res.usage.input_tokens == 2000
+    assert res.trace["llm_calls"] == 3 and res.trace["retrieval_llm_calls"] == 2
+    assert res.trace["answer_cost_usd"] > 0
+    assert not pi._SINK.ledger, "the operation's ledger is closed"
+
+
 def test_pageindex_usage_is_charged_per_call_even_late_and_concurrent():
     import threading
     import time as _t

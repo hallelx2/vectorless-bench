@@ -25,14 +25,13 @@ refused 2.5 Flash-Lite outright (HAL-3048).
 from __future__ import annotations
 
 import contextvars
-import dataclasses
 import os
 import re
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .._claude import is_claude, thinking_param
 from .._llm import DEFAULT_MODEL, patience_seconds, project, require_model
@@ -68,6 +67,11 @@ class _UsageSink:
         self.seconds: Dict[int, float] = {}
         self.orphans = 0
         self.open: Dict[int, Usage] = {}  # operations in flight
+        # Each call's own usage and the time it ended, per operation: a
+        # streamed call reports after its stream closes, so which calls came
+        # before a point in the operation is read from their end times,
+        # never from when their reports arrived.
+        self.ledger: Dict[int, List[Tuple[float, Usage]]] = {}
 
     def enter(self, target: Usage) -> "contextvars.Token":
         with self.lock:
@@ -106,18 +110,22 @@ class _UsageSink:
         return target
 
     def add(self, model: str, prompt: int, completion: int, cached: int, seconds: float = 0.0,
-            call_id: Optional[str] = None) -> None:
+            call_id: Optional[str] = None, ended: Optional[float] = None) -> None:
         with self.lock:
             target = self._finish(call_id) or self._owner()
             if target is None:
                 self.orphans += 1  # a call nobody owns: counted, never charged to a stranger
                 return
             m = model.split("/", 1)[-1]
-            target.input_tokens += prompt
-            target.output_tokens += completion
-            target.total_tokens += prompt + completion
-            target.cost_usd += compute(m, max(0, prompt - cached), completion, cached_tokens=cached)
+            one = Usage(input_tokens=prompt, output_tokens=completion, total_tokens=prompt + completion,
+                        cost_usd=compute(m, max(0, prompt - cached), completion, cached_tokens=cached),
+                        llm_calls=1)
+            target.input_tokens += one.input_tokens
+            target.output_tokens += one.output_tokens
+            target.total_tokens += one.total_tokens
+            target.cost_usd += one.cost_usd
             target.llm_calls += 1
+            self.ledger.setdefault(id(target), []).append((time.time() if ended is None else ended, one))
             self.seconds[id(target)] = self.seconds.get(id(target), 0.0) + max(0.0, seconds)
 
     def failed(self, call_id: Optional[str]) -> None:
@@ -139,6 +147,20 @@ class _UsageSink:
     def call_seconds(self, target: Usage) -> float:
         with self.lock:
             return self.seconds.pop(id(target), 0.0)
+
+    def ended_before(self, target: Usage, cutoff: float) -> Usage:
+        """The part of target's usage from calls that ended by cutoff (epoch
+        seconds), and the operation's ledger closed. Call after exit()."""
+        out = Usage()
+        with self.lock:
+            for ended, one in self.ledger.pop(id(target), []):
+                if ended <= cutoff:
+                    out.input_tokens += one.input_tokens
+                    out.output_tokens += one.output_tokens
+                    out.total_tokens += one.total_tokens
+                    out.cost_usd += one.cost_usd
+                    out.llm_calls += 1
+        return out
 
 
 _SINK = _UsageSink()
@@ -173,9 +195,13 @@ def _install_callback() -> None:
                 seconds = (end_time - start_time).total_seconds()
             except Exception:
                 seconds = 0.0
+            try:  # litellm's datetimes are naive local time, as datetime.now()
+                ended: Optional[float] = end_time.timestamp()
+            except Exception:
+                ended = None
             _SINK.add(str(kwargs.get("model", "")), int(getattr(u, "prompt_tokens", 0) or 0),
                       int(getattr(u, "completion_tokens", 0) or 0), cached, seconds,
-                      call_id=kwargs.get("litellm_call_id"))
+                      call_id=kwargs.get("litellm_call_id"), ended=ended)
 
         async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
             self.log_success_event(kwargs, response_obj, start_time, end_time)
@@ -328,6 +354,7 @@ class PageIndexRetriever:
                     self.setup_meta["failed"].append({"doc": d.doc_id, "error": str(last)[:300]})
         finally:
             drained = _SINK.exit(self.setup_usage, token)
+            _SINK.ended_before(self.setup_usage, 0.0)  # close the ledger
         self.setup_seconds = time.perf_counter() - t0
         self.setup_meta["usage_complete"] = drained
         # Indexing is serial per document, so the model-call seconds are the
@@ -392,6 +419,7 @@ class PageIndexRetriever:
         pages_read: List[int] = []
         retrieval_ms: Optional[float] = None
         retrieval_usage: Optional[Usage] = None
+        answer_at: Optional[float] = None
         answer_chars = 0
         t0 = time.perf_counter()
         token = _SINK.enter(usage)
@@ -422,17 +450,20 @@ class PageIndexRetriever:
                         # same boundary as every system. Its answer is PageIndex's
                         # own and is not scored, so its cost is kept apart.
                         retrieval_ms = (time.perf_counter() - t0) * 1000.0
-                        with _SINK.lock:
-                            retrieval_usage = dataclasses.replace(usage)
+                        # Its cost is the calls that ENDED before this token;
+                        # read once every call has reported (below).
+                        answer_at = time.time()
                     answer_chars += len(str(ev.get("delta") or ""))
         except Exception as e:  # pragma: no cover - network
             _SINK.exit(usage, token)
             _SINK.call_seconds(usage)
+            _SINK.ended_before(usage, 0.0)  # close the ledger
             return RetrievalResult(qid=question.qid, system=self.name, query=question.question, usage=usage,
                                    error=str(e)[:500], cold=cold, trace={"tools": tools}), e
         total_ms = (time.perf_counter() - t0) * 1000.0
         usage_complete = _SINK.exit(usage, token)
         _SINK.call_seconds(usage)
+        retrieval_usage = _SINK.ended_before(usage, answer_at if answer_at is not None else float("inf"))
         if retrieval_ms is None:  # the agent never answered: all of it was retrieval
             retrieval_ms, retrieval_usage = total_ms, usage
         return RetrievalResult(
