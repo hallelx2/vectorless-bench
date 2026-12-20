@@ -84,8 +84,10 @@ Restart=on-failure
 WantedBy=multi-user.target
 EOF
   until docker exec vlb-pg pg_isready -U vectorless >/dev/null 2>&1; do sleep 1; done
-  systemctl daemon-reload && systemctl enable --now vls-server
-  until curl -sf localhost:8080/v1/health >/dev/null; do sleep 1; done
+  # restart, not enable --now: on a reboot systemd has already started the
+  # old binary with the old environment, and enable --now leaves it running.
+  systemctl daemon-reload && systemctl enable vls-server && systemctl restart vls-server
+  until curl -sf localhost:8080/v1/version | grep -q "$SHA"; do sleep 1; done
 else
   docker start vlb-pgvector 2>/dev/null || docker run -d --restart unless-stopped --name vlb-pgvector -e POSTGRES_USER=vlbench -e POSTGRES_PASSWORD=vlbench \
     -e POSTGRES_DB=vlbench -p 127.0.0.1:5433:5432 pgvector/pgvector:pg16
