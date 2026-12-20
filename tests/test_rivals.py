@@ -631,3 +631,51 @@ def test_grep_stops_nudging_after_the_limit(monkeypatch):
     monkeypatch.setattr("vectorless_bench._llm.generate", prose)
     out = _grep_with("a\nb").retrieve(Question(qid="q", doc_id="d", question="?"), k=5)
     assert len(calls) == 3 and out.trace["nudges"] == 2 and out.sections == []
+
+
+def test_raptor_builds_documents_concurrently_and_charges_every_one(monkeypatch):
+    import threading
+    import time as _t
+    from vectorless_bench.retrievers import raptor as rp
+    from vectorless_bench.schema import Doc, Usage
+
+    state = {"in_flight": 0, "peak": 0}
+    lock = threading.Lock()
+
+    class _RA:
+        def __init__(self, config):
+            self.cfg = config
+
+        def add_documents(self, text):
+            with lock:
+                state["in_flight"] += 1
+                state["peak"] = max(state["peak"], state["in_flight"])
+            _t.sleep(0.05)
+            with r._lock:
+                r.setup_usage.cost_usd += 0.001
+            with lock:
+                state["in_flight"] -= 1
+            if text == "bad":
+                raise ValueError("boom")
+
+    import sys, types
+    fake = types.ModuleType("raptor")
+    fake.RetrievalAugmentation, fake.RetrievalAugmentationConfig = _RA, lambda **kw: kw
+    monkeypatch.setitem(sys.modules, "raptor", fake)
+    monkeypatch.setenv("VLBENCH_RAPTOR_BUILD_CONCURRENCY", "4")
+    r = rp.RaptorRetriever(model="claude-haiku-5-5")
+    monkeypatch.setattr(r, "_models", lambda: (None, None, None))
+    docs = [Doc(doc_id=f"d{i}", title="t", content="bad" if i == 3 else f"body {i}") for i in range(8)]
+    r.setup(docs)
+    assert state["peak"] > 1 and r.setup_meta["build_concurrency"] == 4
+    assert len(r._ras) == 7 and [f["doc"] for f in r.setup_meta["failed"]] == ["d3"]
+    assert abs(r.setup_usage.cost_usd - 0.008) < 1e-9
+
+
+def test_pageindex_summary_concurrency_comes_from_the_environment(monkeypatch):
+    from vectorless_bench.retrievers import pageindex as pi
+
+    monkeypatch.setenv("VLBENCH_PAGEINDEX_SUMMARY_CONCURRENCY", "8")
+    assert pi.PageIndexRetriever(model="claude-haiku-5-5").summary_concurrency == 8
+    monkeypatch.delenv("VLBENCH_PAGEINDEX_SUMMARY_CONCURRENCY")
+    assert pi.PageIndexRetriever(model="claude-haiku-5-5").summary_concurrency == 2

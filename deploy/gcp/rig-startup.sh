@@ -95,7 +95,7 @@ else
   # 0600 before the first secret lands, whoever created the file: rig.sh may
   # have appended the engine address already, under a default umask.
   touch /etc/vlbench.env && chmod 600 /etc/vlbench.env
-  sed -i '/^\(GOOGLE_CLOUD_PROJECT\|GOOGLE_CLOUD_LOCATION\|VLBENCH_THINKING_BUDGET\|VLBENCH_PG_DSN\|VECTORLESS_API_KEY\|TYPESAFE_API_KEY\|ANTHROPIC_API_KEY\|VLBENCH_LLM_CONCURRENCY\)=/d' /etc/vlbench.env
+  sed -i '/^\(GOOGLE_CLOUD_PROJECT\|GOOGLE_CLOUD_LOCATION\|VLBENCH_THINKING_BUDGET\|VLBENCH_PG_DSN\|VECTORLESS_API_KEY\|TYPESAFE_API_KEY\|ANTHROPIC_API_KEY\|VLBENCH_LLM_CONCURRENCY\|VLBENCH_PAGEINDEX_SUMMARY_CONCURRENCY\|VLBENCH_RAPTOR_BUILD_CONCURRENCY\)=/d' /etc/vlbench.env
   cat >> /etc/vlbench.env <<EOF
 GOOGLE_CLOUD_PROJECT=$PROJECT
 GOOGLE_CLOUD_LOCATION=global
@@ -111,6 +111,8 @@ EOF
     cat >> /etc/vlbench.env <<EOF
 ANTHROPIC_API_KEY=$(secret vlbench-anthropic-api-key)
 VLBENCH_LLM_CONCURRENCY=32
+VLBENCH_PAGEINDEX_SUMMARY_CONCURRENCY=8
+VLBENCH_RAPTOR_BUILD_CONCURRENCY=8
 EOF
   fi
   mkdir -p /results

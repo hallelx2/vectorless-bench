@@ -18,8 +18,10 @@ a callback and priced from the shared price book, so PageIndex's ingest cost
 
 Model: the run's shared model as a LiteLLM Vertex route
 ("vertex_ai/<model>"), Application Default Credentials, global location.
-Indexing concurrency is held at 4: at higher fan-out Vertex's shared pool
-refused 2.5 Flash-Lite outright (HAL-3048).
+Indexing concurrency (summary calls in flight per document) defaults to 2:
+at higher fan-out Vertex's shared pool refused 2.5 Flash-Lite outright
+(HAL-3048). VLBENCH_PAGEINDEX_SUMMARY_CONCURRENCY raises it for a provider
+with headroom (Claude, 2026-12-20).
 """
 
 from __future__ import annotations
@@ -285,14 +287,16 @@ class PageIndexRetriever:
     name = "pageindex"
 
     def __init__(self, model: str = DEFAULT_MODEL, retrieve_model: Optional[str] = None,
-                 storage_path: Optional[str] = None, summary_concurrency: int = 2,
+                 storage_path: Optional[str] = None, summary_concurrency: Optional[int] = None,
                  **_: object) -> None:
         require_model(model)
         self.model = model
         self.retrieve_model = retrieve_model or model
         require_model(self.retrieve_model)
         self.storage = storage_path or tempfile.mkdtemp(prefix="vlbench-pageindex-")
-        self.summary_concurrency = summary_concurrency
+        if summary_concurrency is None:
+            summary_concurrency = int(os.environ.get("VLBENCH_PAGEINDEX_SUMMARY_CONCURRENCY", "2"))
+        self.summary_concurrency = max(1, int(summary_concurrency))
         self.setup_seconds = 0.0
         self.setup_usage = Usage()
         self._client = None
@@ -325,7 +329,8 @@ class PageIndexRetriever:
             # The indexing lane passes backend keys to litellm.completion verbatim.
             index["backend"] = self._thinking_fields()
         self._client = PageIndexClient(index=index, chat={"model": self._route(self.retrieve_model)})
-        self.setup_meta = {"pageindex_version": md.version("pageindex"), "failed": []}
+        self.setup_meta = {"pageindex_version": md.version("pageindex"), "failed": [],
+                           "summary_concurrency": self.summary_concurrency}
         t0 = time.perf_counter()
         token = _SINK.enter(self.setup_usage)
         try:
