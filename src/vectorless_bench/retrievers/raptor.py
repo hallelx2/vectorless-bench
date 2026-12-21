@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .._llm import DEFAULT_MODEL, _busy, complete_patient, genai_client, require_vertex_model
+from .._llm import DEFAULT_MODEL, _busy, complete_patient, genai_client, require_model
 from ..datasets.base import CORPUS
 from ..pricing import compute_embedding, count_tokens
 from ..schema import Doc, Question, RetrievalResult, RetrievedSection, Usage
@@ -56,13 +56,43 @@ def _embed_patient(call, attempts: int = 8):
     raise RuntimeError("unreachable")
 
 
+_CLUSTER_LOCK = threading.RLock()
+
+
+def _serialize_clustering() -> None:
+    """RAPTOR clusters with UMAP, whose numba kernels abort the process when
+    two threads enter them at once ("Numba workqueue threading layer is
+    terminating", 2026-12-20). Trees built in parallel take turns at the
+    clustering step; their summary calls, where the time goes, stay
+    parallel. Idempotent."""
+    from raptor import cluster_utils  # type: ignore
+
+    inner = cluster_utils.perform_clustering
+    if getattr(inner, "_vlbench_serialized", False):
+        return
+
+    def perform_clustering(*args, **kwargs):
+        with _CLUSTER_LOCK:
+            return inner(*args, **kwargs)
+
+    perform_clustering._vlbench_serialized = True  # type: ignore[attr-defined]
+    cluster_utils.perform_clustering = perform_clustering
+
+
 class RaptorRetriever:
     name = "raptor"
 
     def __init__(self, model: str = DEFAULT_MODEL, embedding_model: str = "gemini-embedding-2",
-                 tb_max_tokens: int = 100, **_: object) -> None:
-        require_vertex_model(model)
+                 tb_max_tokens: int = 100, build_concurrency: Optional[int] = None, **_: object) -> None:
+        require_model(model)
         self.model, self.embedding_model, self.tb_max_tokens = model, embedding_model, tb_max_tokens
+        # Documents whose trees build at once. Each tree is its own and the
+        # usage it charges is locked, so this changes wall time only; 1 (the
+        # default) is the paper's serial build. VLBENCH_RAPTOR_BUILD_CONCURRENCY
+        # sets it for a provider with headroom (Claude, 2026-12-20).
+        if build_concurrency is None:
+            build_concurrency = int(os.environ.get("VLBENCH_RAPTOR_BUILD_CONCURRENCY", "1"))
+        self.build_concurrency = max(1, int(build_concurrency))
         self.setup_seconds = 0.0
         self.setup_usage = Usage()
         self.setup_meta: Dict[str, object] = {}
@@ -111,17 +141,31 @@ class RaptorRetriever:
         summ, emb, qa = self._models()
         from raptor import RetrievalAugmentation, RetrievalAugmentationConfig  # type: ignore
 
-        self.setup_meta = {"raptor_commit": PIN, "failed": []}
+        failed: List[Dict[str, str]] = []
+        self.setup_meta = {"raptor_commit": PIN, "failed": failed, "build_concurrency": self.build_concurrency}
         t0 = time.perf_counter()
-        for d in corpus:
+
+        def build(d: Doc) -> None:
             cfg = RetrievalAugmentationConfig(summarization_model=summ, qa_model=qa, embedding_model=emb,
                                               tb_max_tokens=self.tb_max_tokens)
             ra = RetrievalAugmentation(config=cfg)
             try:
                 ra.add_documents(d.content)
-                self._ras[d.doc_id] = ra
+                with self._lock:
+                    self._ras[d.doc_id] = ra
             except Exception as e:  # one bad document must not void the run
-                self.setup_meta["failed"].append({"doc": d.doc_id, "error": str(e)[:300]})
+                with self._lock:
+                    failed.append({"doc": d.doc_id, "error": str(e)[:300]})
+
+        if self.build_concurrency > 1:
+            _serialize_clustering()
+        if self.build_concurrency == 1:
+            for d in corpus:
+                build(d)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(self.build_concurrency) as pool:
+                list(pool.map(build, corpus))
         self.setup_seconds = time.perf_counter() - t0
 
     def teardown(self) -> None:

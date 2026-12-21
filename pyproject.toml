@@ -17,8 +17,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# the LLM-using systems (full_context, pageindex, agentic rivals, judge): Gemini on Vertex
-llm = ["google-genai>=1.30"]
+# the LLM-using systems (full_context, pageindex, agentic rivals, judge): Gemini on
+# Vertex or Claude on Anthropic (google-genai stays: its types are the callers'
+# shared vocabulary, and embeddings are on Vertex)
+llm = ["google-genai>=1.30", "anthropic>=2.23"]
 # the vector-RAG baseline
 vector = ["google-genai>=1.30", "psycopg[binary]>=3.1", "pgvector>=0.3", "sentence-transformers>=3.0"]
 # the BM25 baseline
@@ -28,15 +30,15 @@ vectorless = ["vectorless-sdk @ git+https://github.com/hallelx2/vectorless-sdk.g
 # public datasets (FinanceBench) + PDF extraction for the downloader
 data = ["datasets>=2.19", "pypdf>=4.0", "requests>=2.31", "pyarrow>=15"]
 # rival systems that run their own published code
-rivals = ["pageindex>=0.4", "litellm>=1.60", "faiss-cpu>=1.8", "umap-learn>=0.5", "tenacity>=8", "tiktoken>=0.7", "openai>=1.40", "transformers>=4.38"]
+rivals = ["pageindex>=0.4", "litellm>=1.114.2", "faiss-cpu>=1.8", "umap-learn>=0.5", "tenacity>=8", "tiktoken>=0.7", "openai>=1.40", "transformers>=4.38"]
 # plots in the report
 viz = ["matplotlib>=3.8"]
 # everything
 all = [
-  "google-genai>=1.30", "sentence-transformers>=3.0",
+  "google-genai>=1.30", "anthropic>=2.23", "sentence-transformers>=3.0",
   "psycopg[binary]>=3.1", "pgvector>=0.3", "rank-bm25>=0.2.2",
   "vectorless-sdk @ git+https://github.com/hallelx2/vectorless-sdk.git@ac879239af1a26eaf1cd4f52f7104641317921df#subdirectory=python", "datasets>=2.19", "pypdf>=4.0", "requests>=2.31", "pyarrow>=15",
-  "matplotlib>=3.8", "pageindex>=0.4", "litellm>=1.60", "faiss-cpu>=1.8", "umap-learn>=0.5", "tenacity>=8", "tiktoken>=0.7", "openai>=1.40", "transformers>=4.38",
+  "matplotlib>=3.8", "pageindex>=0.4", "litellm>=1.114.2", "faiss-cpu>=1.8", "umap-learn>=0.5", "tenacity>=8", "tiktoken>=0.7", "openai>=1.40", "transformers>=4.38",
 ]
 dev = ["pytest>=8.0"]
 

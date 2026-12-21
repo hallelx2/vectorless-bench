@@ -42,6 +42,7 @@ DEFAULT_ALLOW = [
 DEFAULT_RTT_TARGETS = [
     "https://aiplatform.googleapis.com",  # Vertex global endpoint
     "https://api.typesafe.ai",            # Jev
+    "https://aiplatform.us.rep.googleapis.com",  # Gemini Decision (us multi-region)
 ]
 
 

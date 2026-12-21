@@ -184,7 +184,13 @@ class VectorlessRetriever:
                 body, name, ctype = d.content.encode("utf-8"), f"{d.doc_id}.md", d.content_type
             key = None
             if self.reuse_documents:
-                key = "vlbench-" + hashlib.sha256(name.encode() + b"\0" + body).hexdigest()[:40]
+                # The model is part of the key: a document indexed on another
+                # model has another tree, so a run must not reuse it (the
+                # engine's database outlives a change of model; 2026-12-20,
+                # Gemini to Claude). The rig gives the engine and the bench
+                # the same model.
+                model = (getattr(self, "model", None) or "").encode()
+                key = "vlbench-" + hashlib.sha256(name.encode() + b"\0" + body + b"\0" + model).hexdigest()[:40]
             resp = self._client.ingest_document(source=body, filename=name, content_type=ctype,
                                                 idempotency_key=key)
             doc_id = resp.document_id
@@ -202,14 +208,29 @@ class VectorlessRetriever:
         started_at = datetime.now(timezone.utc)
         t0 = time.perf_counter()
         reused = 0
+        failed: List[Dict[str, str]] = []
+
+        def ingest_or_record(d: Doc):
+            # One document the engine cannot take (a scanned PDF, with no
+            # OCR yet) must not void the run, as for every rival: it is
+            # recorded, and its questions fail as "not ingested".
+            try:
+                return ingest(d)
+            except Exception as e:  # pragma: no cover - network
+                failed.append({"doc": d.doc_id, "error": str(e)[:300]})
+                return d.doc_id, None, False
+
         with ThreadPoolExecutor(max_workers=self.ingest_concurrency) as pool:
-            for logical, doc_id, was_reused in pool.map(ingest, corpus):
-                self._doc_ids[logical] = doc_id
+            for logical, doc_id, was_reused in pool.map(ingest_or_record, corpus):
+                if doc_id is not None:
+                    self._doc_ids[logical] = doc_id
                 reused += int(was_reused)
+        if corpus and not self._doc_ids:
+            raise RuntimeError(f"no document was ingested: {failed[0]['error'] if failed else '?'}")
         for logical, doc_id in self._doc_ids.items():
             self._paths[logical] = self._build_path_index(doc_id)
         self.setup_meta = {"documents": len(corpus), "ingest_concurrency": self.ingest_concurrency,
-                           "reused_documents": reused}
+                           "reused_documents": reused, "failed": failed}
         self.setup_seconds = time.perf_counter() - t0
 
     def teardown(self) -> None:  # pragma: no cover - network
@@ -355,6 +376,11 @@ class VectorlessRetriever:
             )
 
         usage = self._usage_from(resp)
+        fallback = _served_by_fallback(getattr(resp, "timing", None))
+        if fallback:
+            return RetrievalResult(qid=question.qid, system=self.name, query=question.question,
+                                   error=fallback, usage=usage, cold=cold,
+                                   trace={"timing": _dump(getattr(resp, "timing", None))})
         return RetrievalResult(
             qid=question.qid,
             system=self.name,
@@ -396,6 +422,11 @@ class VectorlessRetriever:
         except Exception as e:  # pragma: no cover - network
             return RetrievalResult(qid=question.qid, system=self.name, query=question.question,
                                    error=str(e), cold=cold)
+        fallback = _served_by_fallback(getattr(resp, "timing", None))
+        if fallback:
+            return RetrievalResult(qid=question.qid, system=self.name, query=question.question,
+                                   error=fallback, usage=self._usage_from(resp), cold=cold,
+                                   trace={"mode": "corpus", "timing": _dump(getattr(resp, "timing", None))})
         sections: List[RetrievedSection] = []
         for ev in resp.evidence or []:
             doc = logical.get(ev.document_id, ev.document_id)
@@ -458,6 +489,24 @@ def _parse_time(s: str):
         return datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def _served_by_fallback(timing: object) -> Optional[str]:
+    """Why a response is not Vectorless's own, or None.
+
+    When the Judge provider refuses outright (no credit, a revoked key, an
+    outage) the engine serves the query from its fallback strategy, which
+    navigates with the answer model, and the response still names the
+    strategy "navigate" (pkg/retrieval/fallback.go). Its timing shows it: Judge
+    calls that failed and answer-model calls the Judge strategy never makes.
+    Scoring that as Vectorless would score another system, as the 2026-12-20
+    dev run did for 37 LegalBench-RAG questions."""
+    t = _dump(timing) or {}
+    judge, answer = t.get("judge") or {}, t.get("answer_model") or {}
+    if (judge.get("failed") or 0) > 0 and (answer.get("calls") or 0) > 0:
+        return ("served by the engine's fallback strategy: the Judge provider refused "
+                f"{judge.get('failed')} call(s); not a Vectorless result")
+    return None
 
 
 def _dump(obj: object):

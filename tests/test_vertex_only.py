@@ -23,10 +23,11 @@ def test_local_bge_and_jev_are_allowed():
     validate(RunConfig(embedding_model="BAAI/bge-m3", judge=True, judge_model="jev-latest"))
 
 
-def test_require_vertex_model():
-    _llm.require_vertex_model("gemini-2.5-flash-lite")
+def test_require_model():
+    _llm.require_model("gemini-2.5-flash-lite")
+    _llm.require_model("claude-haiku-5-5")
     with pytest.raises(ValueError):
-        _llm.require_vertex_model("gpt-4o-mini")
+        _llm.require_model("gpt-4o-mini")
 
 
 class _UM:
@@ -53,3 +54,15 @@ def test_thinking_budget_env(monkeypatch):
     assert _llm.thinking_budget() is None
     monkeypatch.setenv("VLBENCH_THINKING_BUDGET", "512")
     assert _llm.thinking_budget() == 512
+
+
+def test_a_dev_split_never_shares_a_question_with_the_held_out_one():
+    from vectorless_bench.config import RunConfig
+    from vectorless_bench.runner import _load_dataset
+
+    test = RunConfig(dataset="fixtures", limit=3, sample_seed=0)
+    dev = RunConfig(dataset="fixtures", limit=3, sample_seed=1, holdout_seeds=[0])
+    _, _, tq = _load_dataset(test)
+    _, _, dq = _load_dataset(dev)
+    assert tq and dq
+    assert not {q.qid for q in tq} & {q.qid for q in dq}

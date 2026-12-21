@@ -219,6 +219,51 @@ def test_pageindex_times_retrieval_to_the_first_answer_token(monkeypatch):
     assert res.trace["answer_cost_usd"] > 0
 
 
+def test_pageindex_splits_cost_by_when_calls_ended_not_when_they_reported():
+    """On the Anthropic route LiteLLM reports a streamed call only after the
+    whole stream closes: every report lands after the first answer token.
+    Calls that ENDED before it are still retrieval."""
+    import time as _t
+    from vectorless_bench.retrievers import pageindex as pi
+
+    events = [
+        {"type": "tool_call", "call_id": "1", "name": "get_document_structure", "arguments": {}},
+        {"type": "tool_result", "call_id": "1", "name": "get_document_structure", "output": "tree"},
+        {"type": "tool_call", "call_id": "2", "name": "get_page_content", "arguments": {"pages": "85"}},
+        {"type": "tool_result", "call_id": "2", "name": "get_page_content", "output": "VaR was $47 million"},
+        {"type": "answer", "delta": "VaR fell."},
+    ]
+
+    class _Stream:
+        @property
+        def events(self):
+            ended = []
+            for e in events:
+                if e["type"] == "tool_call":
+                    ended.append(_t.time())  # the turn that asked for this tool is over
+                    _t.sleep(0.01)
+                yield e
+            _t.sleep(0.01)
+            answer_ended = _t.time()
+            # every report arrives now, after the answer
+            for t in ended:
+                pi._SINK.add("anthropic/claude-haiku-5-5", 1000, 50, 0, 0.1, ended=t)
+            pi._SINK.add("anthropic/claude-haiku-5-5", 2000, 80, 0, 0.1, ended=answer_ended)
+
+    class _Client:
+        def chat(self, q, doc_id, stream, **kw):
+            return _Stream()
+
+    r = pi.PageIndexRetriever.__new__(pi.PageIndexRetriever)
+    r._client, r._doc_ids, r.model = _Client(), {"d": "pi-1"}, "claude-haiku-5-5"
+    res = r.retrieve(Question(qid="q", doc_id="d", question="VaR?"), k=5)
+    assert res.error is None
+    assert res.usage.llm_calls == 2 and res.usage.input_tokens == 2000
+    assert res.trace["llm_calls"] == 3 and res.trace["retrieval_llm_calls"] == 2
+    assert res.trace["answer_cost_usd"] > 0
+    assert not pi._SINK.ledger, "the operation's ledger is closed"
+
+
 def test_pageindex_usage_is_charged_per_call_even_late_and_concurrent():
     import threading
     import time as _t
@@ -586,3 +631,102 @@ def test_grep_stops_nudging_after_the_limit(monkeypatch):
     monkeypatch.setattr("vectorless_bench._llm.generate", prose)
     out = _grep_with("a\nb").retrieve(Question(qid="q", doc_id="d", question="?"), k=5)
     assert len(calls) == 3 and out.trace["nudges"] == 2 and out.sections == []
+
+
+def test_raptor_builds_documents_concurrently_and_charges_every_one(monkeypatch):
+    import threading
+    import time as _t
+    from vectorless_bench.retrievers import raptor as rp
+    from vectorless_bench.schema import Doc, Usage
+
+    state = {"in_flight": 0, "peak": 0}
+    lock = threading.Lock()
+
+    class _RA:
+        def __init__(self, config):
+            self.cfg = config
+
+        def add_documents(self, text):
+            with lock:
+                state["in_flight"] += 1
+                state["peak"] = max(state["peak"], state["in_flight"])
+            _t.sleep(0.05)
+            with r._lock:
+                r.setup_usage.cost_usd += 0.001
+            with lock:
+                state["in_flight"] -= 1
+            if text == "bad":
+                raise ValueError("boom")
+
+    import sys, types
+    fake = types.ModuleType("raptor")
+    fake.RetrievalAugmentation, fake.RetrievalAugmentationConfig = _RA, lambda **kw: kw
+    monkeypatch.setitem(sys.modules, "raptor", fake)
+    cu = types.ModuleType("raptor.cluster_utils")
+    cu.perform_clustering = lambda *a, **k: "clustered"
+    fake.cluster_utils = cu
+    monkeypatch.setitem(sys.modules, "raptor.cluster_utils", cu)
+    monkeypatch.setenv("VLBENCH_RAPTOR_BUILD_CONCURRENCY", "4")
+    r = rp.RaptorRetriever(model="claude-haiku-5-5")
+    monkeypatch.setattr(r, "_models", lambda: (None, None, None))
+    docs = [Doc(doc_id=f"d{i}", title="t", content="bad" if i == 3 else f"body {i}") for i in range(8)]
+    r.setup(docs)
+    assert state["peak"] > 1 and r.setup_meta["build_concurrency"] == 4
+    assert len(r._ras) == 7 and [f["doc"] for f in r.setup_meta["failed"]] == ["d3"]
+    assert abs(r.setup_usage.cost_usd - 0.008) < 1e-9
+    assert getattr(cu.perform_clustering, "_vlbench_serialized", False), "clustering takes turns"
+    assert cu.perform_clustering() == "clustered"
+
+
+def test_pageindex_summary_concurrency_comes_from_the_environment(monkeypatch):
+    from vectorless_bench.retrievers import pageindex as pi
+
+    monkeypatch.setenv("VLBENCH_PAGEINDEX_SUMMARY_CONCURRENCY", "8")
+    assert pi.PageIndexRetriever(model="claude-haiku-5-5").summary_concurrency == 8
+    monkeypatch.delenv("VLBENCH_PAGEINDEX_SUMMARY_CONCURRENCY")
+    assert pi.PageIndexRetriever(model="claude-haiku-5-5").summary_concurrency == 2
+
+
+def test_pageindex_answer_starts_after_the_last_tool_call():
+    """Claude narrates before a tool call; that text is not the answer."""
+    import time as _t
+    from vectorless_bench.retrievers import pageindex as pi
+
+    events = [
+        {"type": "answer", "delta": "Let me look at the structure."},
+        {"type": "tool_call", "call_id": "1", "name": "get_page_content", "arguments": {"pages": "3"}},
+        {"type": "tool_result", "call_id": "1", "name": "get_page_content", "output": "revenue 10"},
+        {"type": "answer", "delta": "Revenue was 10."},
+    ]
+
+    class _Stream:
+        @property
+        def events(self):
+            t_first = None
+            for e in events:
+                if e["type"] == "tool_call":
+                    t_first = _t.time()
+                    _t.sleep(0.01)
+                yield e
+            _t.sleep(0.01)
+            pi._SINK.add("anthropic/claude-haiku-5-5", 1000, 50, 0, 0.1, ended=t_first)
+            pi._SINK.add("anthropic/claude-haiku-5-5", 2000, 80, 0, 0.1, ended=_t.time())
+
+    class _Client:
+        def chat(self, q, doc_id, stream, **kw):
+            return _Stream()
+
+    r = pi.PageIndexRetriever.__new__(pi.PageIndexRetriever)
+    r._client, r._doc_ids, r.model = _Client(), {"d": "pi-1"}, "claude-haiku-5-5"
+    res = r.retrieve(Question(qid="q", doc_id="d", question="revenue?"), k=5)
+    assert res.trace["retrieval_llm_calls"] == 1 and res.usage.input_tokens == 1000
+    assert res.trace["answer_chars"] == len("Revenue was 10.")
+
+
+def test_pageindex_text_documents_are_not_applicable():
+    from vectorless_bench.retrievers import pageindex as pi
+
+    r = pi.PageIndexRetriever.__new__(pi.PageIndexRetriever)
+    r._doc_ids, r._not_pdf = {}, {"manual"}
+    res = r.retrieve(Question(qid="q", doc_id="manual", question="?"), k=5)
+    assert res.error.startswith("n/a:")

@@ -18,23 +18,25 @@ a callback and priced from the shared price book, so PageIndex's ingest cost
 
 Model: the run's shared model as a LiteLLM Vertex route
 ("vertex_ai/<model>"), Application Default Credentials, global location.
-Indexing concurrency is held at 4: at higher fan-out Vertex's shared pool
-refused 2.5 Flash-Lite outright (HAL-3048).
+Indexing concurrency (summary calls in flight per document) defaults to 2:
+at higher fan-out Vertex's shared pool refused 2.5 Flash-Lite outright
+(HAL-3048). VLBENCH_PAGEINDEX_SUMMARY_CONCURRENCY raises it for a provider
+with headroom (Claude, 2026-12-20).
 """
 
 from __future__ import annotations
 
 import contextvars
-import dataclasses
 import os
 import re
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from .._llm import DEFAULT_MODEL, patience_seconds, project, require_vertex_model
+from .._claude import is_claude, thinking_param
+from .._llm import DEFAULT_MODEL, patience_seconds, project, require_model
 from ..datasets.base import CORPUS
 from ..pricing import compute
 from ..schema import Doc, Question, RetrievalResult, RetrievedSection, Usage
@@ -67,6 +69,11 @@ class _UsageSink:
         self.seconds: Dict[int, float] = {}
         self.orphans = 0
         self.open: Dict[int, Usage] = {}  # operations in flight
+        # Each call's own usage and the time it ended, per operation: a
+        # streamed call reports after its stream closes, so which calls came
+        # before a point in the operation is read from their end times,
+        # never from when their reports arrived.
+        self.ledger: Dict[int, List[Tuple[float, Usage]]] = {}
 
     def enter(self, target: Usage) -> "contextvars.Token":
         with self.lock:
@@ -105,18 +112,22 @@ class _UsageSink:
         return target
 
     def add(self, model: str, prompt: int, completion: int, cached: int, seconds: float = 0.0,
-            call_id: Optional[str] = None) -> None:
+            call_id: Optional[str] = None, ended: Optional[float] = None) -> None:
         with self.lock:
             target = self._finish(call_id) or self._owner()
             if target is None:
                 self.orphans += 1  # a call nobody owns: counted, never charged to a stranger
                 return
             m = model.split("/", 1)[-1]
-            target.input_tokens += prompt
-            target.output_tokens += completion
-            target.total_tokens += prompt + completion
-            target.cost_usd += compute(m, max(0, prompt - cached), completion, cached_tokens=cached)
+            one = Usage(input_tokens=prompt, output_tokens=completion, total_tokens=prompt + completion,
+                        cost_usd=compute(m, max(0, prompt - cached), completion, cached_tokens=cached),
+                        llm_calls=1)
+            target.input_tokens += one.input_tokens
+            target.output_tokens += one.output_tokens
+            target.total_tokens += one.total_tokens
+            target.cost_usd += one.cost_usd
             target.llm_calls += 1
+            self.ledger.setdefault(id(target), []).append((time.time() if ended is None else ended, one))
             self.seconds[id(target)] = self.seconds.get(id(target), 0.0) + max(0.0, seconds)
 
     def failed(self, call_id: Optional[str]) -> None:
@@ -138,6 +149,20 @@ class _UsageSink:
     def call_seconds(self, target: Usage) -> float:
         with self.lock:
             return self.seconds.pop(id(target), 0.0)
+
+    def ended_before(self, target: Usage, cutoff: float) -> Usage:
+        """The part of target's usage from calls that ended by cutoff (epoch
+        seconds), and the operation's ledger closed. Call after exit()."""
+        out = Usage()
+        with self.lock:
+            for ended, one in self.ledger.pop(id(target), []):
+                if ended <= cutoff:
+                    out.input_tokens += one.input_tokens
+                    out.output_tokens += one.output_tokens
+                    out.total_tokens += one.total_tokens
+                    out.cost_usd += one.cost_usd
+                    out.llm_calls += 1
+        return out
 
 
 _SINK = _UsageSink()
@@ -172,9 +197,13 @@ def _install_callback() -> None:
                 seconds = (end_time - start_time).total_seconds()
             except Exception:
                 seconds = 0.0
+            try:  # litellm's datetimes are naive local time, as datetime.now()
+                ended: Optional[float] = end_time.timestamp()
+            except Exception:
+                ended = None
             _SINK.add(str(kwargs.get("model", "")), int(getattr(u, "prompt_tokens", 0) or 0),
                       int(getattr(u, "completion_tokens", 0) or 0), cached, seconds,
-                      call_id=kwargs.get("litellm_call_id"))
+                      call_id=kwargs.get("litellm_call_id"), ended=ended)
 
         async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
             self.log_success_event(kwargs, response_obj, start_time, end_time)
@@ -258,14 +287,16 @@ class PageIndexRetriever:
     name = "pageindex"
 
     def __init__(self, model: str = DEFAULT_MODEL, retrieve_model: Optional[str] = None,
-                 storage_path: Optional[str] = None, summary_concurrency: int = 2,
+                 storage_path: Optional[str] = None, summary_concurrency: Optional[int] = None,
                  **_: object) -> None:
-        require_vertex_model(model)
+        require_model(model)
         self.model = model
         self.retrieve_model = retrieve_model or model
-        require_vertex_model(self.retrieve_model)
+        require_model(self.retrieve_model)
         self.storage = storage_path or tempfile.mkdtemp(prefix="vlbench-pageindex-")
-        self.summary_concurrency = summary_concurrency
+        if summary_concurrency is None:
+            summary_concurrency = int(os.environ.get("VLBENCH_PAGEINDEX_SUMMARY_CONCURRENCY", "2"))
+        self.summary_concurrency = max(1, int(summary_concurrency))
         self.setup_seconds = 0.0
         self.setup_usage = Usage()
         self._client = None
@@ -273,25 +304,44 @@ class PageIndexRetriever:
         self.setup_meta: Dict[str, Any] = {}
 
     def _route(self, m: str) -> str:
-        return f"vertex_ai/{m}"
+        return f"anthropic/{m}" if is_claude(m) else f"vertex_ai/{m}"
+
+    def _thinking_fields(self) -> Dict[str, Any]:
+        """The run's thinking setting in the wire's own vocabulary, so
+        PageIndex thinks exactly as much as every other system. Claude only:
+        on Vertex the thinking budget reaches LiteLLM another way."""
+        if not is_claude(getattr(self, "model", "") or ""):
+            return {}
+        th = thinking_param()
+        return {"thinking": th} if th else {}
 
     def setup(self, corpus: List[Doc]) -> None:
-        os.environ.setdefault("VERTEXAI_PROJECT", project())
-        os.environ.setdefault("VERTEXAI_LOCATION", os.environ.get("GOOGLE_CLOUD_LOCATION", "global"))
+        if not is_claude(self.model):
+            os.environ.setdefault("VERTEXAI_PROJECT", project())
+            os.environ.setdefault("VERTEXAI_LOCATION", os.environ.get("GOOGLE_CLOUD_LOCATION", "global"))
         _install_callback()
         from pageindex import PageIndexClient  # type: ignore
         import importlib.metadata as md
 
-        self._client = PageIndexClient(
-            index={"model": self._route(self.model), "storage_path": self.storage,
-                   "summary_concurrency": self.summary_concurrency},
-            chat={"model": self._route(self.retrieve_model)},
-        )
-        self.setup_meta = {"pageindex_version": md.version("pageindex"), "failed": []}
+        index: Dict[str, Any] = {"model": self._route(self.model), "storage_path": self.storage,
+                                 "summary_concurrency": self.summary_concurrency}
+        if self._thinking_fields():
+            # The indexing lane passes backend keys to litellm.completion verbatim.
+            index["backend"] = self._thinking_fields()
+        self._client = PageIndexClient(index=index, chat={"model": self._route(self.retrieve_model)})
+        self._not_pdf: set = set()
+        self.setup_meta = {"pageindex_version": md.version("pageindex"), "failed": [],
+                           "summary_concurrency": self.summary_concurrency}
         t0 = time.perf_counter()
         token = _SINK.enter(self.setup_usage)
         try:
             for d in corpus:
+                if not (d.path and d.path.lower().endswith(".pdf")):
+                    # PageIndex 0.4's local mode reads PDFs only ("only PDF
+                    # files are supported in local mode"): a text document is
+                    # a question it cannot be asked, not a failure.
+                    self._not_pdf.add(d.doc_id)
+                    continue
                 path = self._source_path(d)
                 # Vertex shared capacity refuses bursts (429); a document is
                 # retried after a pause until patience_seconds() runs out,
@@ -316,8 +366,10 @@ class PageIndexRetriever:
                     self.setup_meta["failed"].append({"doc": d.doc_id, "error": str(last)[:300]})
         finally:
             drained = _SINK.exit(self.setup_usage, token)
+            _SINK.ended_before(self.setup_usage, 0.0)  # close the ledger
         self.setup_seconds = time.perf_counter() - t0
         self.setup_meta["usage_complete"] = drained
+        self.setup_meta["not_pdf"] = sorted(self._not_pdf)
         # Indexing is serial per document, so the model-call seconds are the
         # LLM phase and the rest is PageIndex's local parse and bookkeeping
         # (summary calls overlap at summary_concurrency, so the LLM figure is
@@ -327,8 +379,9 @@ class PageIndexRetriever:
         self.setup_meta["local_seconds"] = round(max(0.0, self.setup_seconds - llm_seconds), 3)
 
     def _source_path(self, d: Doc) -> str:
-        """PageIndex's own parser reads the original: a PDF as is, anything
-        else as Markdown (its other supported input)."""
+        """The file PageIndex's parser reads: a PDF as is. (Its local mode
+        refuses anything else, so setup only sends PDFs; the Markdown
+        branch serves the cloud mode.)"""
         if d.path and d.path.lower().endswith((".pdf", ".md")):
             return d.path
         p = Path(self.storage) / "src" / f"{re.sub(r'[^A-Za-z0-9_.-]+', '_', d.doc_id)[:150]}.md"
@@ -370,6 +423,9 @@ class PageIndexRetriever:
             return RetrievalResult(qid=question.qid, system=self.name, query=question.question, cold=cold,
                                    error="n/a: PageIndex's agent reads one indexed document; this question spans the corpus"), None
         pid = self._doc_ids.get(question.doc_id)
+        if pid is None and question.doc_id in getattr(self, "_not_pdf", ()):
+            return RetrievalResult(qid=question.qid, system=self.name, query=question.question, cold=cold,
+                                   error="n/a: PageIndex's local mode reads PDFs only; this document is text"), None
         if pid is None:
             return RetrievalResult(qid=question.qid, system=self.name, query=question.question, cold=cold,
                                    error=f"document {question.doc_id!r} was not indexed by PageIndex"), None
@@ -380,14 +436,21 @@ class PageIndexRetriever:
         pages_read: List[int] = []
         retrieval_ms: Optional[float] = None
         retrieval_usage: Optional[Usage] = None
+        answer_at: Optional[float] = None
         answer_chars = 0
         t0 = time.perf_counter()
         token = _SINK.enter(usage)
         try:
-            stream = self._client.chat(question.question, doc_id=pid, stream=True)
+            extra = self._thinking_fields()
+            stream = self._client.chat(question.question, doc_id=pid, stream=True,
+                                       **({"extra_body": extra} if extra else {}))
             for ev in stream.events:
                 kind = ev.get("type")
                 if kind == "tool_call":
+                    # Text the model wrote before this call (Claude narrates
+                    # a step before taking it) was not the answer: the
+                    # answer is what follows the last tool call.
+                    retrieval_ms, answer_at, answer_chars = None, None, 0
                     name = str(ev.get("name"))
                     tools.append(name)
                     args[str(ev.get("call_id") or len(tools))] = ev.get("arguments")
@@ -408,17 +471,20 @@ class PageIndexRetriever:
                         # same boundary as every system. Its answer is PageIndex's
                         # own and is not scored, so its cost is kept apart.
                         retrieval_ms = (time.perf_counter() - t0) * 1000.0
-                        with _SINK.lock:
-                            retrieval_usage = dataclasses.replace(usage)
+                        # Its cost is the calls that ENDED before this token;
+                        # read once every call has reported (below).
+                        answer_at = time.time()
                     answer_chars += len(str(ev.get("delta") or ""))
         except Exception as e:  # pragma: no cover - network
             _SINK.exit(usage, token)
             _SINK.call_seconds(usage)
+            _SINK.ended_before(usage, 0.0)  # close the ledger
             return RetrievalResult(qid=question.qid, system=self.name, query=question.question, usage=usage,
                                    error=str(e)[:500], cold=cold, trace={"tools": tools}), e
         total_ms = (time.perf_counter() - t0) * 1000.0
         usage_complete = _SINK.exit(usage, token)
         _SINK.call_seconds(usage)
+        retrieval_usage = _SINK.ended_before(usage, answer_at if answer_at is not None else float("inf"))
         if retrieval_ms is None:  # the agent never answered: all of it was retrieval
             retrieval_ms, retrieval_usage = total_ms, usage
         return RetrievalResult(

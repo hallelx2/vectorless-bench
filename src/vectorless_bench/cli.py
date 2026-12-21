@@ -39,6 +39,10 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         cfg.repeats = args.repeats
     if args.limit is not None:
         cfg.limit = args.limit
+    if getattr(args, "sample_seed", None) is not None:
+        cfg.sample_seed = args.sample_seed
+    if getattr(args, "holdout_seed", None):
+        cfg.holdout_seeds = list(args.holdout_seed)
     if args.model:
         cfg.model = args.model
     if args.answer_model:
@@ -56,6 +60,10 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         cfg.out_dir = args.out
     if args.judge:
         cfg.judge = True
+    if getattr(args, "judge_model", None):
+        # the grader: jev-latest or gemini-decision-2. Verdicts from two
+        # graders do not compare, so a comparison holds it fixed.
+        cfg.judge_model = args.judge_model
     if args.warm:
         cfg.cold = False
     if args.phase:
@@ -210,8 +218,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--k", type=int, help="top-k sections to retrieve")
     r.add_argument("--repeats", type=int, help="reruns per question (determinism)")
     r.add_argument("--limit", type=int, help="sample N questions (stratified)")
+    r.add_argument("--sample-seed", type=int, help="the sample's seed (default: the config's, 0 = the pilot)")
+    r.add_argument("--holdout-seed", type=int, action="append",
+                   help="exclude every question this seed's sample (same --limit) would pick; repeatable")
     r.add_argument("--model", help="retrieval model")
     r.add_argument("--answer-model", help="the run's shared model: sets both the systems' model and the answer step's")
+    r.add_argument("--judge-model", help="the grader: jev-latest or gemini-decision-2 (hold it fixed across compared runs)")
     r.add_argument("--out", help="output dir (default: runs/)")
     r.add_argument("--judge", action="store_true", help="enable LLM-judge axis")
     r.add_argument("--warm", action="store_true", help="allow warm caches (not cold)")

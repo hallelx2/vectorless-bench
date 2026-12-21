@@ -22,11 +22,16 @@ class RunConfig:
     cold: bool = True  # intent to bypass caches (see retriever notes)
     limit: Optional[int] = None  # sample this many questions (stratified)
     sample_seed: int = 0
+    # Questions another seed's sample would pick are removed before this
+    # run samples, so a dev split never shares a question with the test
+    # split (seed 0 is the pilot): tune on one, report on the other.
+    holdout_seeds: List[int] = field(default_factory=list)
     out_dir: str = "runs"
 
     # models
-    # Every generative call is Gemini on Vertex; every embedding is Gemini on
-    # Vertex or a local BGE model (see _llm.py). validate() enforces it.
+    # Every generative call is Gemini on Vertex or Claude on Anthropic, one
+    # family per run; every embedding is Gemini on Vertex or a local BGE model
+    # (see _llm.py). validate() enforces it.
     model: str = "gemini-3.5-flash-lite"  # the answer model, shared by every system (HAL-3048)
     embedding_model: str = "gemini-embedding-2"
     judge: bool = False
@@ -67,7 +72,22 @@ class RunConfig:
 
 
 def _is_vertex_or_local(model: str) -> bool:
-    return model.startswith("gemini") or model.startswith("jev") or "/" in model
+    return (model.startswith("gemini") or model.startswith("claude") or model.startswith("jev")
+            or "/" in model)
+
+
+def _is_decision_model(model: str) -> bool:
+    """A System One model (Jev, Gemini Decision) picks from a closed set and
+    generates nothing, so it is outside the generative-family fairness rule:
+    grading a Claude run on Gemini Decision gives no system a different
+    answering model."""
+    return model.startswith("jev") or model.startswith("gemini-decision")
+
+
+def _family(model: str) -> str:
+    if _is_decision_model(model):
+        return ""
+    return "claude" if model.startswith("claude") else "gemini" if model.startswith("gemini") else ""
 
 
 def validate(cfg: "RunConfig") -> None:
@@ -88,8 +108,18 @@ def validate(cfg: "RunConfig") -> None:
     bad = {k: v for k, v in named.items() if not _is_vertex_or_local(v)}
     if bad:
         raise ValueError(
-            "models outside Vertex Gemini / local BGE / Jev: "
+            "models outside Vertex Gemini / Claude / local BGE / Jev / Gemini Decision: "
             + ", ".join(f"{k}={v!r}" for k, v in sorted(bad.items()))
+        )
+    # Fairness: every generative call in a run comes from one family, so no
+    # system answers with a different provider's model than another.
+    generative = {k: v for k, v in named.items()
+                  if k != "embedding_model" and not k.endswith("embedding_model") and _family(v)}
+    families = {_family(v) for v in generative.values()}
+    if len(families) > 1:
+        raise ValueError(
+            "a run mixes generative model families: "
+            + ", ".join(f"{k}={v!r}" for k, v in sorted(generative.items()))
         )
 
 

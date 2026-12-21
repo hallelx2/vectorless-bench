@@ -227,3 +227,76 @@ def test_setup_ingests_concurrently_and_counts_reused_documents():
     assert len(r._doc_ids) == 8 and r._doc_ids["d3"] == "srv_d3.md"
     assert all(k and k.startswith("vlbench-") for k in state["keys"]) and len(set(state["keys"])) == 8
     assert r.setup_meta["reused_documents"] == 1 and r.setup_meta["ingest_concurrency"] == 4
+
+    # Another model, same documents: every key changes, so nothing indexed
+    # on the first model is reused.
+    first = list(state["keys"])
+    state["keys"].clear()
+    r.model = "claude-haiku-5-5"
+    r._doc_ids = {}
+    r.setup([Doc(doc_id=f"d{i}", title="t", content=f"body {i}") for i in range(8)])
+    assert not set(first) & set(state["keys"])
+
+
+def test_a_document_the_engine_refuses_is_recorded_not_fatal():
+    from types import SimpleNamespace as NS
+
+    from vectorless_bench.retrievers.vectorless import VectorlessRetriever
+    from vectorless_bench.schema import Doc, Question
+
+    class _Client:
+        def ingest_document(self, source, filename, content_type, idempotency_key=None):
+            if filename.startswith("scan"):
+                raise RuntimeError("parse: pdf: parsed but no extractable text")
+            return NS(document_id="srv_" + filename)
+
+        def wait_for_ready(self, doc_id, timeout):
+            return NS(created_at="2999-01-01T00:00:00Z")
+
+        def get_document_tree(self, doc_id):
+            return NS(sections=[])
+
+    r = VectorlessRetriever.__new__(VectorlessRetriever)
+    r._client, r.ingest_concurrency, r.reuse_documents, r.ingest_timeout = _Client(), 2, False, 5
+    r._doc_ids, r._paths, r.setup_usage = {}, {}, None
+    r.setup([Doc(doc_id="scan", title="t", content="x"), Doc(doc_id="ok", title="t", content="y")])
+    assert list(r._doc_ids) == ["ok"]
+    assert [f["doc"] for f in r.setup_meta["failed"]] == ["scan"]
+    res = r.retrieve(Question(qid="q", doc_id="scan", question="?"), k=5)
+    assert res.error and "not ingested" in res.error
+
+
+def test_an_answer_served_by_the_engines_fallback_is_an_error_not_a_vectorless_result():
+    """When the Judge provider refuses (no credit, 2026-12-20), the engine
+    serves the query from its fallback strategy and still names it
+    "navigate". That is another system: the question must fail loudly, not
+    be scored as Vectorless."""
+    from types import SimpleNamespace as NS
+
+    from vectorless_bench.retrievers.vectorless import VectorlessRetriever, _PathIndex
+    from vectorless_bench.schema import Question
+
+    def timing(judge_failed, answer_calls):
+        return NS(model_dump=lambda: {"judge": {"calls": 2, "failed": judge_failed},
+                                      "answer_model": {"calls": answer_calls, "failed": 0}})
+
+    class _Client:
+        def __init__(self, t):
+            self.t = t
+
+        def query(self, doc, question, **kw):
+            return NS(sections=[NS(id="s1", title="Item 7", content="revenue 10", page=None, confidence=None)],
+                      strategy="navigate", model="", abstained=False, elapsed_ms=900, timing=self.t,
+                      usage=NS(input_tokens=10, output_tokens=5, total_tokens=15, cost_usd=0.0001, llm_calls=3))
+
+    def run(t):
+        r = VectorlessRetriever.__new__(VectorlessRetriever)
+        r.name, r._client, r.server_cache_disabled = "vectorless", _Client(t), True
+        r.model = r.max_tokens = r.max_parallel_calls = None
+        r._doc_ids, r._paths = {"d": "srv_d"}, {"d": _PathIndex()}
+        return r.retrieve(Question(qid="q", doc_id="d", question="revenue?"), k=5)
+
+    served = run(timing(judge_failed=2, answer_calls=3))
+    assert served.error and "fallback" in served.error
+    ok = run(timing(judge_failed=0, answer_calls=0))
+    assert ok.error is None and ok.sections

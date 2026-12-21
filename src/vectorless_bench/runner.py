@@ -71,6 +71,9 @@ def _load_dataset(cfg: RunConfig):
         questions = ds.questions_for_available_corpus()  # skip missing docs
     else:
         questions = ds.questions()
+    if cfg.holdout_seeds:
+        held = {q.qid for s in cfg.holdout_seeds for q in ds.subset(list(questions), cfg.limit, s)}
+        questions = [q for q in questions if q.qid not in held]
     questions = ds.subset(questions, cfg.limit, cfg.sample_seed)
     # Keep only docs the selected questions are asked over. A per-document
     # question is asked over its own document. A corpus-level question
@@ -168,6 +171,10 @@ def run(cfg: RunConfig, progress: bool = True) -> Path:
             }
             if getattr(retriever, "engine_version", None):
                 engine_versions[system] = retriever.engine_version
+            # On disk as soon as each system has built its index: a run
+            # stopped partway keeps the index costs of what it finished.
+            (out_dir / "setup.json").write_text(json.dumps(setup_info, indent=2, default=str),
+                                                encoding="utf-8")
             try:
                 spend.add(getattr(su, "cost_usd", 0.0) if su else 0.0)
                 if cfg.phase == "throughput":

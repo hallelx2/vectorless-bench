@@ -20,10 +20,19 @@
 #   deploy/gcp/rig.sh worker-down NAME
 #
 # Knobs (env): PROJECT ZONE MACHINE ENGINE_REF BENCH_REF BUCKET MODEL THINKING_BUDGET
+#   JUDGE (gemini | jev: the engine's Judge and the bench's grader; default gemini)
 #   ANSWER_MODEL (worker-run: the shared model every system and the answer step use)
+#   WORKER_SYSTEMS (worker-run: a comma list, to split one dataset's systems across workers)
+#   WORKER_ARGS (worker-run: extra vlbench run flags, e.g. "--sample-seed 1 --holdout-seed 0" for the dev split)
+#   ENGINE_ZONE (the engine VM's zone when workers sit in another one; the VPC is global)
 # Prereqs: gcloud logged in; the vlbench-runner service account (Vertex user,
 # bucket writer, secret accessor); secrets vlbench-typesafe-api-key (the Jev
-# key) and vlbench-engine-api-key (created by `up` if missing).
+# key) and vlbench-engine-api-key (created by `up` if missing); for a claude-*
+# MODEL, vlbench-anthropic-api-key (the Claude key every system and the
+# engine use). Embeddings stay on Vertex whatever the MODEL.
+#
+# Restart stopped VMs on new refs or a new model, keeping their disks:
+#   MODEL=claude-haiku-5-5 ENGINE_REF=... BENCH_REF=... deploy/gcp/rig.sh restart VM [VM ...]
 set -euo pipefail
 
 PROJECT=${PROJECT:-vectorless-prod}
@@ -36,8 +45,16 @@ BENCH_REF=${BENCH_REF:-main}
 BUCKET=${BUCKET:-gs://vectorless-prod-bench}
 MODEL=${MODEL:-gemini-2.5-flash-lite}
 THINKING_BUDGET=${THINKING_BUDGET:-0}
+# The Judge for both the engine's navigation and the bench's grading:
+# "gemini" (Gemini Decision 2 on the Decisions API, the VM's service
+# account, no key) or "jev" (TypeSafe, secret vlbench-typesafe-api-key).
+# Gemini since 2026-12-21, when Jev's credit had run out.
+JUDGE=${JUDGE:-gemini}
+case $JUDGE in gemini) JUDGE_MODEL=gemini-decision-2 ;; jev) JUDGE_MODEL=jev-latest ;;
+  *) echo "JUDGE must be gemini or jev, got $JUDGE" >&2; exit 2 ;; esac
 SA=${SA:-vlbench-runner@${PROJECT}.iam.gserviceaccount.com}
 ENGINE_VM=${ENGINE_VM:-vlb-engine}
+ENGINE_ZONE=${ENGINE_ZONE:-$ZONE}
 BENCH_VM=${BENCH_VM:-vlb-bench}
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -65,7 +82,16 @@ ensure_secrets() {
     echo "  printf %s \"\$TYPESAFE_API_KEY\" | gcloud secrets create vlbench-typesafe-api-key --project $PROJECT --data-file=-" >&2
     exit 1
   fi
-  for s in vlbench-engine-api-key vlbench-typesafe-api-key; do
+  local secrets="vlbench-engine-api-key vlbench-typesafe-api-key"
+  case "$MODEL" in claude-*)
+    if ! g secrets describe vlbench-anthropic-api-key >/dev/null 2>&1; then
+      echo "missing secret vlbench-anthropic-api-key (MODEL=$MODEL runs on Anthropic): create it" >&2
+      echo "from a file holding the key, with gcloud secrets create ... --data-file=FILE" >&2
+      exit 1
+    fi
+    secrets="$secrets vlbench-anthropic-api-key" ;;
+  esac
+  for s in $secrets; do
     g secrets add-iam-policy-binding "$s" --member="serviceAccount:$SA" --role=roles/secretmanager.secretAccessor >/dev/null
   done
 }
@@ -78,7 +104,7 @@ create_vm() {
     --boot-disk-size="$disk" --boot-disk-type="$disk_type" \
     --service-account="$SA" --scopes=cloud-platform \
     --labels="vlbench=1,role=$role" \
-    --metadata="engine-ref=$ENGINE_REF,bench-ref=$BENCH_REF,model=$MODEL,thinking-budget=$THINKING_BUDGET,role=$role" \
+    --metadata="engine-ref=$ENGINE_REF,bench-ref=$BENCH_REF,model=$MODEL,thinking-budget=$THINKING_BUDGET,judge=$JUDGE,role=$role" \
     --metadata-from-file=startup-script="$HERE/rig-startup.sh" >/dev/null
   echo "created $name ($machine, $ZONE)"
 }
@@ -93,7 +119,7 @@ wait_ready() {
   exit 1
 }
 
-engine_ip() { g compute instances describe "$ENGINE_VM" --zone="$ZONE" --format='value(networkInterfaces[0].networkIP)'; }
+engine_ip() { g compute instances describe "$ENGINE_VM" --zone="$ENGINE_ZONE" --format='value(networkInterfaces[0].networkIP)'; }
 
 cmd=${1:-}
 case $cmd in
@@ -159,7 +185,8 @@ case $cmd in
 set -uo pipefail
 set -a; . /etc/vlbench.env; set +a
 cd /opt/vectorless-bench
-git fetch -q origin && git checkout -q $BENCH_REF && git pull -q --ff-only || true
+git fetch -q origin && { git checkout -q --detach origin/$BENCH_REF 2>/dev/null || git checkout -q --detach $BENCH_REF; } \
+  || { echo "=== cannot check out $BENCH_REF: refusing to run stale code"; gcloud storage cp /root/$JOB.log $BUCKET/runs/$JOB.log; exit 1; }
 HOME=/root /usr/local/bin/uv sync -q --extra all
 mkdir -p data/cache
 gcloud storage rsync -r --quiet $BUCKET/data/cache data/cache
@@ -168,8 +195,8 @@ for d in $DATASETS; do
   echo "=== \$(date -u +%FT%TZ) \$d"
   mkdir -p data/\$d
   gcloud storage rsync -r --quiet $BUCKET/data/\$d data/\$d
-  out=/results/acc-\$d${ANSWER_MODEL:+-$ANSWER_MODEL}-$STAMP
-  HOME=/root /usr/local/bin/uv run --no-sync vlbench run --config configs/pilot/\$d.yaml --phase accuracy --out \$out ${ANSWER_MODEL:+--answer-model $ANSWER_MODEL} || failed="\$failed \$d"
+  out=/results/acc-\$d${ANSWER_MODEL:+-$ANSWER_MODEL}-$JUDGE${RUN_TAG:+-$RUN_TAG}-$NAME-$STAMP
+  HOME=/root /usr/local/bin/uv run --no-sync vlbench run --config configs/pilot/\$d.yaml --phase accuracy --out \$out ${ANSWER_MODEL:+--answer-model $ANSWER_MODEL} --judge-model $JUDGE_MODEL ${WORKER_SYSTEMS:+--systems $WORKER_SYSTEMS} ${WORKER_ARGS:-} || failed="\$failed \$d"
   gcloud storage cp -r \$out $BUCKET/runs/
   gcloud storage cp /root/$JOB.log $BUCKET/runs/$JOB.log
 done
@@ -178,6 +205,29 @@ gcloud storage cp /root/$JOB.log $BUCKET/runs/$JOB.log
 EOS
     on "$NAME" "sudo bash -c 'setsid nohup bash /root/$JOB.sh > /root/$JOB.log 2>&1 < /dev/null &'; echo started"
     echo "started $JOB on $NAME ($DATASETS); results -> $BUCKET/runs/acc-<dataset>-$STAMP/"
+    ;;
+  restart)
+    # A stopped VM keeps its disk (datasets, environment, indexes): give it
+    # the current startup script and refs, start it, wait until ready. The
+    # startup script re-runs on every boot and re-reads this metadata.
+    shift
+    [ $# -gt 0 ] || { echo "usage: rig.sh restart VM [VM ...]" >&2; exit 2; }
+    ensure_secrets
+    for vm in "$@"; do
+      g compute instances add-metadata "$vm" --zone="$ZONE" \
+        --metadata="engine-ref=$ENGINE_REF,bench-ref=$BENCH_REF,model=$MODEL,thinking-budget=$THINKING_BUDGET,judge=$JUDGE" \
+        --metadata-from-file=startup-script="$HERE/rig-startup.sh" >/dev/null
+      if [ "$(g compute instances describe "$vm" --zone="$ZONE" --format='value(status)')" = RUNNING ]; then
+        # A running VM does not boot, so its startup script would not re-run
+        # and the old ready marker would pass wait_ready at once while the old
+        # build kept serving. Clear the marker and run the script now.
+        on "$vm" "sudo rm -f /var/run/vlb-ready && sudo nohup google_metadata_script_runner startup >/dev/null 2>&1 &" >/dev/null
+        echo "re-running startup on $vm"
+      else
+        g compute instances start "$vm" --zone="$ZONE" >/dev/null && echo "started $vm"
+      fi
+    done
+    for vm in "$@"; do wait_ready "$vm"; done
     ;;
   worker-down)
     NAME=${2:?usage: rig.sh worker-down NAME}

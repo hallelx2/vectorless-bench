@@ -31,6 +31,7 @@ system_params:
     server_cache_disabled: true
     reuse_documents: true
     ingest_concurrency: 8
+    ingest_timeout: 1800           # its largest PDFs take the engine past 10 minutes
   vector_rag:
     backend: pgvector
   vector_bge:
