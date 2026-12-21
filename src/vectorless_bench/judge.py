@@ -21,9 +21,12 @@ right?
    the question id, the same ones for every system) are graded twice and the
    agreement is reported.
 
-A judge_model that is not Jev falls back to a generative grader (the old
-path), kept only so a run without a Jev key still works; its numbers are not
-the published ones.
+judge_model "gemini-decision-2" grades the same closed-set choice on
+Google's Gemini Decision 2 instead (decisions.py), through the same path.
+Its verdicts are not interchangeable with Jev's: compare systems only
+within one grader. Any other judge_model falls back to a generative grader
+(the old path), kept only so a run without a System One model still works;
+its numbers are not the published ones.
 
 Spend (generation + grading) is reported as judge_usd, apart from the
 system's own cost.
@@ -161,6 +164,12 @@ class Judge:
             from .jev import Jev
 
             self._jev = Jev(model=judge_model)
+        elif judge_model.startswith("gemini-decision"):
+            # Gemini Decision 2 answers the same closed-set choice with the
+            # same client shape, so it grades through the same path.
+            from .decisions import Decisions
+
+            self._jev = Decisions(model=judge_model)
 
     def evaluate(self, question: Question, sections: Sequence[RetrievedSection],
                  answer_parts: Optional[List[Any]] = None) -> JudgeResult:

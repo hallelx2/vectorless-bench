@@ -11,6 +11,7 @@ set -euxo pipefail
 md() { curl -sf -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1" || true; }
 ROLE=$(md role); ENGINE_REF=$(md engine-ref); BENCH_REF=$(md bench-ref)
 MODEL=$(md model); THINKING_BUDGET=$(md thinking-budget)
+JUDGE=$(md judge); JUDGE=${JUDGE:-jev}  # metadata set before the knob existed meant Jev
 PROJECT=$(curl -sf -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/project/project-id)
 
 export DEBIAN_FRONTEND=noninteractive
@@ -63,6 +64,15 @@ VLS_DATABASE_URL=postgres://vectorless:vectorless@127.0.0.1:5432/engine?sslmode=
 VLS_AUTH_API_KEY=$(secret vlbench-engine-api-key)
 VLS_TYPESAFE_API_KEY=$(secret vlbench-typesafe-api-key)
 EOF
+  if [ "$JUDGE" = gemini ]; then
+    # Gemini Decision 2 as the Judge, on the VM's service account. The
+    # explicit driver wins over the TypeSafe key above.
+    cat >> /etc/vectorless-engine.env <<EOF
+VLS_LLM_JUDGE_DRIVER=gemini
+VLS_LLM_JUDGE_GEMINI_PROJECT=$PROJECT
+VLS_LLM_JUDGE_GEMINI_LOCATION=us
+EOF
+  fi
   if [ "$PROVIDER" = anthropic ]; then
     cat >> /etc/vectorless-engine.env <<EOF
 VLS_LLM_DRIVER=anthropic

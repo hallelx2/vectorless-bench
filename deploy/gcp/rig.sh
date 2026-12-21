@@ -20,6 +20,7 @@
 #   deploy/gcp/rig.sh worker-down NAME
 #
 # Knobs (env): PROJECT ZONE MACHINE ENGINE_REF BENCH_REF BUCKET MODEL THINKING_BUDGET
+#   JUDGE (gemini | jev: the engine's Judge and the bench's grader; default gemini)
 #   ANSWER_MODEL (worker-run: the shared model every system and the answer step use)
 #   WORKER_SYSTEMS (worker-run: a comma list, to split one dataset's systems across workers)
 #   WORKER_ARGS (worker-run: extra vlbench run flags, e.g. "--sample-seed 1 --holdout-seed 0" for the dev split)
@@ -44,6 +45,13 @@ BENCH_REF=${BENCH_REF:-main}
 BUCKET=${BUCKET:-gs://vectorless-prod-bench}
 MODEL=${MODEL:-gemini-2.5-flash-lite}
 THINKING_BUDGET=${THINKING_BUDGET:-0}
+# The Judge for both the engine's navigation and the bench's grading:
+# "gemini" (Gemini Decision 2 on the Decisions API, the VM's service
+# account, no key) or "jev" (TypeSafe, secret vlbench-typesafe-api-key).
+# Gemini since 2026-12-21, when Jev's credit had run out.
+JUDGE=${JUDGE:-gemini}
+case $JUDGE in gemini) JUDGE_MODEL=gemini-decision-2 ;; jev) JUDGE_MODEL=jev-latest ;;
+  *) echo "JUDGE must be gemini or jev, got $JUDGE" >&2; exit 2 ;; esac
 SA=${SA:-vlbench-runner@${PROJECT}.iam.gserviceaccount.com}
 ENGINE_VM=${ENGINE_VM:-vlb-engine}
 ENGINE_ZONE=${ENGINE_ZONE:-$ZONE}
@@ -96,7 +104,7 @@ create_vm() {
     --boot-disk-size="$disk" --boot-disk-type="$disk_type" \
     --service-account="$SA" --scopes=cloud-platform \
     --labels="vlbench=1,role=$role" \
-    --metadata="engine-ref=$ENGINE_REF,bench-ref=$BENCH_REF,model=$MODEL,thinking-budget=$THINKING_BUDGET,role=$role" \
+    --metadata="engine-ref=$ENGINE_REF,bench-ref=$BENCH_REF,model=$MODEL,thinking-budget=$THINKING_BUDGET,judge=$JUDGE,role=$role" \
     --metadata-from-file=startup-script="$HERE/rig-startup.sh" >/dev/null
   echo "created $name ($machine, $ZONE)"
 }
@@ -187,8 +195,8 @@ for d in $DATASETS; do
   echo "=== \$(date -u +%FT%TZ) \$d"
   mkdir -p data/\$d
   gcloud storage rsync -r --quiet $BUCKET/data/\$d data/\$d
-  out=/results/acc-\$d${ANSWER_MODEL:+-$ANSWER_MODEL}${RUN_TAG:+-$RUN_TAG}-$NAME-$STAMP
-  HOME=/root /usr/local/bin/uv run --no-sync vlbench run --config configs/pilot/\$d.yaml --phase accuracy --out \$out ${ANSWER_MODEL:+--answer-model $ANSWER_MODEL} ${WORKER_SYSTEMS:+--systems $WORKER_SYSTEMS} ${WORKER_ARGS:-} || failed="\$failed \$d"
+  out=/results/acc-\$d${ANSWER_MODEL:+-$ANSWER_MODEL}-$JUDGE${RUN_TAG:+-$RUN_TAG}-$NAME-$STAMP
+  HOME=/root /usr/local/bin/uv run --no-sync vlbench run --config configs/pilot/\$d.yaml --phase accuracy --out \$out ${ANSWER_MODEL:+--answer-model $ANSWER_MODEL} --judge-model $JUDGE_MODEL ${WORKER_SYSTEMS:+--systems $WORKER_SYSTEMS} ${WORKER_ARGS:-} || failed="\$failed \$d"
   gcloud storage cp -r \$out $BUCKET/runs/
   gcloud storage cp /root/$JOB.log $BUCKET/runs/$JOB.log
 done
@@ -207,7 +215,7 @@ EOS
     ensure_secrets
     for vm in "$@"; do
       g compute instances add-metadata "$vm" --zone="$ZONE" \
-        --metadata="engine-ref=$ENGINE_REF,bench-ref=$BENCH_REF,model=$MODEL,thinking-budget=$THINKING_BUDGET" \
+        --metadata="engine-ref=$ENGINE_REF,bench-ref=$BENCH_REF,model=$MODEL,thinking-budget=$THINKING_BUDGET,judge=$JUDGE" \
         --metadata-from-file=startup-script="$HERE/rig-startup.sh" >/dev/null
       if [ "$(g compute instances describe "$vm" --zone="$ZONE" --format='value(status)')" = RUNNING ]; then
         # A running VM does not boot, so its startup script would not re-run

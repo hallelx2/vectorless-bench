@@ -60,6 +60,10 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         cfg.out_dir = args.out
     if args.judge:
         cfg.judge = True
+    if getattr(args, "judge_model", None):
+        # the grader: jev-latest or gemini-decision-2. Verdicts from two
+        # graders do not compare, so a comparison holds it fixed.
+        cfg.judge_model = args.judge_model
     if args.warm:
         cfg.cold = False
     if args.phase:
@@ -219,6 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="exclude every question this seed's sample (same --limit) would pick; repeatable")
     r.add_argument("--model", help="retrieval model")
     r.add_argument("--answer-model", help="the run's shared model: sets both the systems' model and the answer step's")
+    r.add_argument("--judge-model", help="the grader: jev-latest or gemini-decision-2 (hold it fixed across compared runs)")
     r.add_argument("--out", help="output dir (default: runs/)")
     r.add_argument("--judge", action="store_true", help="enable LLM-judge axis")
     r.add_argument("--warm", action="store_true", help="allow warm caches (not cold)")

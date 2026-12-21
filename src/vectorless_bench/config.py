@@ -76,7 +76,17 @@ def _is_vertex_or_local(model: str) -> bool:
             or "/" in model)
 
 
+def _is_decision_model(model: str) -> bool:
+    """A System One model (Jev, Gemini Decision) picks from a closed set and
+    generates nothing, so it is outside the generative-family fairness rule:
+    grading a Claude run on Gemini Decision gives no system a different
+    answering model."""
+    return model.startswith("jev") or model.startswith("gemini-decision")
+
+
 def _family(model: str) -> str:
+    if _is_decision_model(model):
+        return ""
     return "claude" if model.startswith("claude") else "gemini" if model.startswith("gemini") else ""
 
 
@@ -98,7 +108,7 @@ def validate(cfg: "RunConfig") -> None:
     bad = {k: v for k, v in named.items() if not _is_vertex_or_local(v)}
     if bad:
         raise ValueError(
-            "models outside Vertex Gemini / Claude / local BGE / Jev: "
+            "models outside Vertex Gemini / Claude / local BGE / Jev / Gemini Decision: "
             + ", ".join(f"{k}={v!r}" for k, v in sorted(bad.items()))
         )
     # Fairness: every generative call in a run comes from one family, so no

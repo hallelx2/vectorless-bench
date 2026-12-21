@@ -47,6 +47,10 @@ PRICES: Dict[str, Tuple[float, float, float]] = {
     # TypeSafe Jev: input only; output is free (docs.typesafe.ai, 2026-09-17).
     "jev-1.13.0": (0.042, 0.0, 0.042),
     "jev-latest": (0.042, 0.0, 0.042),
+    # Google Gemini Decision 2: input only, output never billed. Global
+    # Standard PayGo list; decisions.py applies the us/eu and Priority
+    # uplifts (cloud.google.com/vertex-ai/generative-ai/pricing, 2026-12-21).
+    "gemini-decision-2": (0.10, 0.0, 0.10),
 }
 
 # Cache-write rate (5-minute TTL), USD per 1M tokens, for providers that
